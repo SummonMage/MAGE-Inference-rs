@@ -1,0 +1,19 @@
+[package]
+name = "mage-inference"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+repository = "https://github.com/SummonMage/MAGE-Inference-rs"
+
+[features]
+vision = ["dep:candle-core", "dep:image"]
+vulkan = ["dep:ash", "dep:bytemuck", "dep:pollster", "dep:wgpu"]
+
+[dependencies]
+half = "2.7"
+ash = { version = "0.38", default-features = false, optional = true }
+bytemuck = { version = "1.25", optional = true }
+candle-core = { version = "0.9.2", default-features = false, optional = true }
+image = { version = "0.25.10", default-features = false, features = ["png"], optional = true }
+pollster = { version = "0.4", optional = true }
+wgpu = { version = "30.0.2", default-features = false, features = ["std", "vulkan", "wgsl"], optional = true }
