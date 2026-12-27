@@ -1,6 +1,8 @@
 //! Local and daemon execution share the same package registry and device lease.
 //! Only trusted, installed manifests define arguments, paths and executables.
 use crate::memory::Budget;
+#[cfg(target_os = "linux")]
+pub mod ideogram;
 pub mod trace;
 use sha2::{Digest, Sha256};
 use std::sync::Arc;
@@ -262,6 +264,20 @@ impl Host {
                 job.operation
             )
         })?;
+        self.execute(&job.operation, binding, cancel, status, None, |dir, cmd| {
+            binding.op.prepare(&job, dir, cmd)
+        })
+    }
+
+    fn execute(
+        &self,
+        operation: &str,
+        binding: &Binding,
+        cancel: &AtomicBool,
+        status: &dyn Fn(String),
+        stderr_line: Option<LineHandler>,
+        prepare: impl FnOnce(&Path, &mut Command) -> Result<BTreeSet<String>, String>,
+    ) -> Result<Files, String> {
         let tmp = tempfile::tempdir().map_err(error)?;
         let dir = tmp.path().canonicalize().map_err(error)?;
         if let Some(expected) = &binding.binary_sha256 {
@@ -306,7 +322,7 @@ impl Host {
         if let Some(weights) = &binding.weights {
             cmd.arg("--weights").arg(weights);
         }
-        let outputs = binding.op.prepare(&job, &dir, &mut cmd)?;
+        let outputs = prepare(&dir, &mut cmd)?;
         // A file lease covers multiple clients and local Studio instances as well
         // as the daemon. The worker inherits only its assigned budget.
         let lock = fs::OpenOptions::new()
@@ -330,8 +346,8 @@ impl Host {
             .budget
             .reserve(u64::from(session.gib) << 30)
             .map_err(error)?;
-        status(format!("Running {}", job.operation));
-        let stdout = launch(cmd, cancel, status, session)?;
+        status(format!("Running {operation}"));
+        let stdout = launch(cmd, cancel, status, session, stderr_line)?;
         let mut remaining = (512usize << 20) - stdout.len();
         let mut files = Files::from([("stdout".into(), stdout)]);
         for name in outputs {
@@ -435,11 +451,14 @@ impl Operation {
     }
 }
 
+type LineHandler = Box<dyn Fn(&str) + Send>;
+
 fn launch(
     mut cmd: Command,
     cancel: &AtomicBool,
     status: &dyn Fn(String),
     session: &Session,
+    stderr_line: Option<LineHandler>,
 ) -> Result<Vec<u8>, String> {
     #[cfg(unix)]
     std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
@@ -485,6 +504,9 @@ fn launch(
         let mut tail = String::new();
         let mut counters = trace::Counters::default();
         for line in BufReader::new(stderr).lines().map_while(Result::ok) {
+            if let Some(ref handle) = stderr_line {
+                handle(&line);
+            }
             if let Some(record) = line.strip_prefix("MAGE_TRANSFER ") {
                 counters.record(record);
             } else if let Some(record) = line.strip_prefix("ARCANA_PROGRESS|") {
