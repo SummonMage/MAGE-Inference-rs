@@ -1395,6 +1395,7 @@ dependencies = [
  "gemm",
  "half",
  "image",
+ "libc",
  "ort",
  "pollster",
  "rayon",

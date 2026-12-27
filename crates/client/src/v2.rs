@@ -3,6 +3,7 @@
 use super::*;
 use serde::{Deserialize, Serialize};
 use std::sync::atomic::{AtomicBool, Ordering};
+mod transfer;
 
 pub const VERSION: &str = "2";
 pub const MEDIA: &str = "application/vnd.mage.files";
@@ -69,6 +70,9 @@ pub type Metadata = (Id, String, serde_json::Value);
 
 #[derive(Serialize, Deserialize)]
 pub struct Status {
+    pub job_id: Id,
+    pub request_id: Id,
+    pub operation: String,
     pub state: State,
     pub progress: Option<String>,
     pub failure: Option<Failure>,
@@ -80,7 +84,7 @@ async fn bounded(mut response: Response, limit: usize) -> Result<Vec<u8>, String
         return Err("response too large".into());
     }
     let mut data = Vec::new();
-    while let Some(chunk) = response.chunk().await.map_err(|e| e.to_string())? {
+    while let Some(chunk) = response.chunk().await.map_err(interrupted)? {
         if chunk.len() > limit - data.len() {
             return Err("response too large".into());
         }
@@ -89,8 +93,19 @@ async fn bounded(mut response: Response, limit: usize) -> Result<Vec<u8>, String
     Ok(data)
 }
 
+pub fn retryable(error: &str) -> bool {
+    error.starts_with("transient: ")
+}
+
+fn interrupted(_: reqwest::Error) -> String {
+    "transient: interrupted inference connection".into()
+}
+
 async fn checked(request: reqwest::RequestBuilder) -> Result<Response, String> {
-    let response = request.send().await.map_err(|e| e.to_string())?;
+    let response = request.send().await.map_err(interrupted)?;
+    if response.status().is_server_error() || matches!(response.status().as_u16(), 408 | 429) {
+        return Err(format!("transient: inference server: {}", response.status()));
+    }
     if response
         .headers()
         .get(VERSION_HEADER)
@@ -127,22 +142,19 @@ impl Client {
         if cancel.load(Ordering::Relaxed) {
             return Err("cancelled".into());
         }
-        let frame = encode((Id::new_v4(), job.operation, job.params), &job.inputs)?;
+        let request_id = Id::new_v4();
+        let accepted = self.submit_operation(&job, request_id).await?;
         drop(job.inputs);
-        let accepted: Accepted = json(
-            self.versioned(Method::POST, "v2/jobs", VERSION)
-                .header(reqwest::header::CONTENT_TYPE, MEDIA)
-                .body(frame),
-        )
-        .await?;
-        let path = format!("v2/jobs/{}", accepted.job_id);
         let mut previous = None;
         let asset = loop {
             if cancel.load(Ordering::Relaxed) {
-                checked(self.versioned(Method::POST, &format!("{path}/cancel"), VERSION)).await?;
+                self.cancel_operation(accepted.job_id).await?;
                 return Err("cancelled".into());
             }
-            let current: Status = json(self.versioned(Method::GET, &path, VERSION)).await?;
+            let current = self.operation_status(accepted.job_id).await?;
+            if current.request_id != request_id || current.operation != job.operation {
+                return Err("mismatched operation".into());
+            }
             if let Some(message) = current.progress {
                 if previous.as_ref() != Some(&message) {
                     status(message.clone());
@@ -161,18 +173,7 @@ impl Client {
                 _ => tokio::time::sleep(Duration::from_millis(150)).await,
             }
         };
-        if asset.byte_length > MAX_FRAME as u64 || asset.media_type != MEDIA {
-            return Err("invalid operation result metadata".into());
-        }
-        let response =
-            checked(self.versioned(Method::GET, &format!("{path}/result"), VERSION)).await?;
-        let data = bounded(response, asset.byte_length as usize).await?;
-        if data.len() as u64 != asset.byte_length
-            || format!("{:x}", Sha256::digest(&data)) != asset.sha256
-        {
-            return Err("wrong result length or checksum".into());
-        }
-        decode::<()>(&data).map(|(_, files)| files)
+        self.download_operation(accepted.job_id, &asset).await
     }
 }
 
