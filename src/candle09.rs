@@ -8,6 +8,12 @@ use candle_core::{
 use candle_nn_09::{Linear as Dense, VarBuilder};
 use std::sync::{Arc, OnceLock};
 
+mod compute;
+#[cfg(feature = "vulkan")]
+pub mod dispatch;
+pub mod geometry;
+pub use compute::{attention, device, device_for, matmul};
+
 pub fn enabled() -> bool {
     std::env::var_os("ARCANA_GENERATOR_Q4").as_deref() == Some("1".as_ref())
 }
@@ -21,6 +27,10 @@ pub struct Linear {
 }
 
 impl Linear {
+    pub fn dense(weight: Tensor, bias: Option<Tensor>) -> Self {
+        Self::build(weight, bias, false)
+    }
+
     pub fn new(weight: Tensor, bias: Option<Tensor>) -> Self {
         Self::build(weight, bias, enabled())
     }
@@ -81,6 +91,7 @@ impl From<Dense> for Linear {
 
 impl Module for Linear {
     fn forward(&self, x: &Tensor) -> Result<Tensor> {
+        let _workspace = compute::projection(x, self)?;
         let Some(op) = self.packed.as_ref() else {
             return Dense::new(self.weight().clone(), self.bias.clone()).forward(x);
         };
@@ -105,6 +116,15 @@ impl Module for Linear {
 pub fn linear(i: usize, o: usize, vb: VarBuilder) -> Result<Linear> {
     candle_nn_09::linear(i, o, vb).map(Into::into)
 }
+pub fn dense(i: usize, o: usize, vb: VarBuilder) -> Result<Linear> {
+    let op = candle_nn_09::linear(i, o, vb)?;
+    Ok(Linear::dense(op.weight().clone(), op.bias().cloned()))
+}
+
+pub fn dense_no_bias(i: usize, o: usize, vb: VarBuilder) -> Result<Linear> {
+    Ok(Linear::dense(vb.get((o, i), "weight")?, None))
+}
+
 pub fn linear_no_bias(i: usize, o: usize, vb: VarBuilder) -> Result<Linear> {
     candle_nn_09::linear_no_bias(i, o, vb).map(Into::into)
 }
