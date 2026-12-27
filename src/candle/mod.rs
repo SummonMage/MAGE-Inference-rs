@@ -1,6 +1,9 @@
 //! Candle 0.10 inference primitives. Keep a cache per checkpoint and drop it
 //! at stage boundaries. CPU dispatch has no ROCm runtime dependency.
-use candle_core_010::{quantized::{GgmlDType, QMatMul, QTensor}, DType, Module, Result, Tensor};
+use candle_core_010::{
+    DType, Module, Result, Tensor,
+    quantized::{GgmlDType, QMatMul, QTensor},
+};
 
 #[cfg(not(feature = "rocm"))]
 #[path = "cpu.rs"]
@@ -39,7 +42,11 @@ impl Linear {
         } else {
             QMatMul::Tensor(weight.clone())
         };
-        Ok(Self { op, bias, dtype: weight.dtype() })
+        Ok(Self {
+            op,
+            bias,
+            dtype: weight.dtype(),
+        })
     }
 
     pub fn is_packed(&self) -> bool {
@@ -50,13 +57,16 @@ impl Linear {
 impl Module for Linear {
     fn forward(&self, x: &Tensor) -> Result<Tensor> {
         let mut dims = x.dims().to_vec();
-        let width = dims.last_mut().ok_or_else(|| candle_core_010::Error::Msg("scalar input".into()))?;
+        let width = dims
+            .last_mut()
+            .ok_or_else(|| candle_core_010::Error::Msg("scalar input".into()))?;
         let flat = x.contiguous()?.reshape(((), *width))?;
         let y = match &self.op {
             QMatMul::QTensor(w) => {
                 let input = flat.to_dtype(DType::F32)?;
                 // Decode at most 64 MiB for a large CPU prefill.
-                if flat.dim(0)? >= 64 && w.shape().elem_count() <= 16 * 1024 * 1024
+                if flat.dim(0)? >= 64
+                    && w.shape().elem_count() <= 16 * 1024 * 1024
                     && std::env::var_os("ARCANA_Q4_PACKED_ONLY").is_none()
                 {
                     input.matmul(&w.dequantize(flat.device())?.t()?)?
@@ -90,7 +100,10 @@ mod tests {
             assert_eq!(layer.is_packed(), width != 17);
             let y = layer.forward(&x)?;
             assert_eq!(y.dims(), &[2, 3, 32]);
-            let diff = (y - (width + 1) as f64)?.abs()?.max_all()?.to_scalar::<f32>()?;
+            let diff = (y - (width + 1) as f64)?
+                .abs()?
+                .max_all()?
+                .to_scalar::<f32>()?;
             // Bound the relative error, including quantized scale rounding.
             assert!(diff < width as f32 * 0.01, "{width}: {diff}");
         }

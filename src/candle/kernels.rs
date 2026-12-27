@@ -1,7 +1,9 @@
 //! F32 attention for (tokens, heads, width) tensors. The two
 //! rocBLAS products and row softmax share the projection handle's default
 //! stream. Only Q/K/V and the result cross PCIe, not the quadratic scores.
-use super::{check, hipMemcpy, rocblas_sgemm, Buffer, Context, Device, Error, Result, Tensor, STATE};
+use super::{
+    Buffer, Context, Device, Error, Result, STATE, Tensor, check, hipMemcpy, rocblas_sgemm,
+};
 use candle_core_010 as candle_core;
 use std::cell::RefCell;
 use std::ffi::{c_char, c_void};
@@ -28,9 +30,19 @@ pub struct DenseCache {
 }
 
 impl Matrix {
-    fn load(vb: &candle_nn::VarBuilder<'_>, ctx: &mut Context, budget: usize, cache: &mut DenseCache,
-            n: usize, packed: bool) -> Result<Option<Self>> {
-        let dtype = if packed { candle_core::DType::BF16 } else { candle_core::DType::F32 };
+    fn load(
+        vb: &candle_nn::VarBuilder<'_>,
+        ctx: &mut Context,
+        budget: usize,
+        cache: &mut DenseCache,
+        n: usize,
+        packed: bool,
+    ) -> Result<Option<Self>> {
+        let dtype = if packed {
+            candle_core::DType::BF16
+        } else {
+            candle_core::DType::F32
+        };
         let w = match cache.ready.remove(&vb.prefix()) {
             Some(w) if w.dtype() == dtype => w,
             _ => vb.get_unchecked_dtype("weight", dtype)?,
@@ -60,13 +72,17 @@ impl Matrix {
         if packed {
             let (storage, layout) = w.storage_and_layout();
             let (candle_core::Storage::Cpu(candle_core::CpuStorage::BF16(src)), Some((start, end))) =
-                (&*storage, layout.contiguous_offsets()) else {
-                    return Err(Error::Msg("invalid BF16 checkpoint layout".into()));
-                };
+                (&*storage, layout.contiguous_offsets())
+            else {
+                return Err(Error::Msg("invalid BF16 checkpoint layout".into()));
+            };
             let data = &src[start..end];
             buffer.reserve(bytes.div_ceil(4))?;
             // SAFETY: destination covers the contiguous BF16 slice. H2D is synchronous.
-            check(unsafe { hipMemcpy(buffer.data, data.as_ptr().cast(), size_of_val(data), 1) }, "BF16 upload")?;
+            check(
+                unsafe { hipMemcpy(buffer.data, data.as_ptr().cast(), size_of_val(data), 1) },
+                "BF16 upload",
+            )?;
             ctx.overflow.reserve(m * k)?;
         } else {
             buffer.upload(&w)?;
@@ -79,28 +95,53 @@ impl DenseCache {
     // Overlap the next block's page faults with this block's GPU work.
     // Keep at most two blocks of host buffers, never duplicate cached weights.
     /// Stage only weights missing from the resident cache, one block ahead.
-    pub fn next_block(&mut self, next: Option<candle_nn::VarBuilder<'static>>, projections: &[&str]) {
-        self.ready = self.pending.take().and_then(|reader| reader.join().ok()).unwrap_or_default();
+    pub fn next_block(
+        &mut self,
+        next: Option<candle_nn::VarBuilder<'static>>,
+        projections: &[&str],
+    ) {
+        self.ready = self
+            .pending
+            .take()
+            .and_then(|reader| reader.join().ok())
+            .unwrap_or_default();
         let Some(next) = next else { return };
         if !STATE.with(|state| state.borrow().is_some()) || !KERNEL.with(|k| k.borrow().is_some()) {
             return;
         }
-        let missing: Vec<_> = projections.iter().map(|&name| next.pp(name))
-            .filter(|vb| !self.layers.contains_key(&vb.prefix())).collect();
+        let missing: Vec<_> = projections
+            .iter()
+            .map(|&name| next.pp(name))
+            .filter(|vb| !self.layers.contains_key(&vb.prefix()))
+            .collect();
         if !missing.is_empty() {
-            self.pending = std::thread::Builder::new().spawn(move || {
-                missing.into_iter().filter_map(|vb| {
-                    let w = vb.get_unchecked_dtype("weight", candle_core::DType::BF16).ok()?;
-                    Some((vb.prefix(), w))
-                }).collect()
-            }).ok();
+            self.pending = std::thread::Builder::new()
+                .spawn(move || {
+                    missing
+                        .into_iter()
+                        .filter_map(|vb| {
+                            let w = vb
+                                .get_unchecked_dtype("weight", candle_core::DType::BF16)
+                                .ok()?;
+                            Some((vb.prefix(), w))
+                        })
+                        .collect()
+                })
+                .ok();
         }
     }
 
-    pub fn linear(&mut self, vb: &candle_nn::VarBuilder<'_>, x: &Tensor, bias: bool) -> Result<Option<Tensor>> {
+    pub fn linear(
+        &mut self,
+        vb: &candle_nn::VarBuilder<'_>,
+        x: &Tensor,
+        bias: bool,
+    ) -> Result<Option<Tensor>> {
         let budget = super::projection_budget();
-        if budget == 0 || std::env::var_os("ARCANA_Q4_ROCM").as_deref() != Some("1".as_ref())
-            || std::env::var_os("ARCANA_Q4_PACKED_ONLY").is_some() {
+        if budget == 0
+            || std::env::var_os("ARCANA_Q4_ROCM").as_deref() != Some("1".as_ref())
+            || std::env::var_os("ARCANA_Q4_PACKED_ONLY").is_some()
+        {
             return Ok(None);
         }
         let key = vb.prefix();
@@ -110,8 +151,14 @@ impl DenseCache {
             if state.is_none() {
                 let mut ctx = Context::default();
                 // SAFETY: this thread owns the handle until Context::drop.
-                check(unsafe { super::rocblas_create_handle(&mut ctx.handle) }, "init")?;
-                eprintln!("ROCm · native weights · {} MiB projection budget", budget >> 20);
+                check(
+                    unsafe { super::rocblas_create_handle(&mut ctx.handle) },
+                    "init",
+                )?;
+                eprintln!(
+                    "ROCm · native weights · {} MiB projection budget",
+                    budget >> 20
+                );
                 *state = Some(ctx);
             }
             let ctx = state.as_mut().unwrap();
@@ -123,11 +170,23 @@ impl DenseCache {
                 let Some(w) = Matrix::load(vb, ctx, budget, self, n, packed)? else {
                     let w = vb.get_unchecked("weight")?;
                     let m = w.dim(0)?;
-                    return candle_core::Module::forward(&candle_nn::Linear::new(w,
-                        if bias { Some(vb.get(m, "bias")?) } else { None }), x).map(Some);
+                    return candle_core::Module::forward(
+                        &candle_nn::Linear::new(
+                            w,
+                            if bias { Some(vb.get(m, "bias")?) } else { None },
+                        ),
+                        x,
+                    )
+                    .map(Some);
                 };
-                if self.bytes + w.buffer.bytes + ctx.input.bytes + ctx.output.bytes +
-                   ctx.overflow.bytes + (256 << 20) <= budget {
+                if self.bytes
+                    + w.buffer.bytes
+                    + ctx.input.bytes
+                    + ctx.output.bytes
+                    + ctx.overflow.bytes
+                    + (256 << 20)
+                    <= budget
+                {
                     self.bytes += w.buffer.bytes;
                     self.layers.entry(key).or_insert(w)
                 } else {
@@ -141,13 +200,23 @@ impl DenseCache {
             }
             let data = if packed {
                 ctx.overflow.reserve(m * k)?;
-                KERNEL.with(|kernel| kernel.borrow().as_ref().unwrap().expand(&w.buffer, &ctx.overflow, m * k))?;
+                KERNEL.with(|kernel| {
+                    kernel
+                        .borrow()
+                        .as_ref()
+                        .unwrap()
+                        .expand(&w.buffer, &ctx.overflow, m * k)
+                })?;
                 ctx.overflow.data
             } else {
                 w.buffer.data
             };
             let y = ctx.multiply(data, x, m, n, k, m * n)?;
-            Ok(Some(if bias { y.broadcast_add(&vb.get(m, "bias")?)? } else { y }))
+            Ok(Some(if bias {
+                y.broadcast_add(&vb.get(m, "bias")?)?
+            } else {
+                y
+            }))
         })
     }
 }
@@ -155,8 +224,12 @@ impl DenseCache {
 #[link(name = "hiprtc")]
 unsafe extern "C" {
     fn hiprtcCreateProgram(
-        program: *mut Handle, source: *const c_char, name: *const c_char,
-        count: i32, headers: *const *const c_char, names: *const *const c_char,
+        program: *mut Handle,
+        source: *const c_char,
+        name: *const c_char,
+        count: i32,
+        headers: *const *const c_char,
+        names: *const *const c_char,
     ) -> i32;
     fn hiprtcCompileProgram(program: Handle, count: i32, options: *const *const c_char) -> i32;
     fn hiprtcGetCodeSize(program: Handle, size: *mut usize) -> i32;
@@ -169,8 +242,17 @@ unsafe extern "C" {
     fn hipModuleUnload(module: Handle) -> i32;
     fn hipModuleGetFunction(func: *mut Handle, module: Handle, name: *const c_char) -> i32;
     fn hipModuleLaunchKernel(
-        kernel: Handle, gx: u32, gy: u32, gz: u32, bx: u32, by: u32, bz: u32,
-        shared: u32, stream: Handle, params: *mut Handle, extra: *mut Handle,
+        kernel: Handle,
+        gx: u32,
+        gy: u32,
+        gz: u32,
+        bx: u32,
+        by: u32,
+        bz: u32,
+        shared: u32,
+        stream: Handle,
+        params: *mut Handle,
+        extra: *mut Handle,
     ) -> i32;
 }
 
@@ -246,8 +328,17 @@ impl Kernel {
         // SAFETY: static NUL-terminated source and names, no extra headers.
         // Destroy the compiler program even when device libraries are absent.
         unsafe {
-            check(hiprtcCreateProgram(&mut program, SOURCE.as_ptr(), c"attention.hip".as_ptr(),
-                                      0, null(), null()), "create softmax")?;
+            check(
+                hiprtcCreateProgram(
+                    &mut program,
+                    SOURCE.as_ptr(),
+                    c"attention.hip".as_ptr(),
+                    0,
+                    null(),
+                    null(),
+                ),
+                "create softmax",
+            )?;
             let mut compile = || -> Result<Vec<u8>> {
                 check(hiprtcCompileProgram(program, 0, null()), "compile softmax")?;
                 check(hiprtcGetCodeSize(program, &mut size), "softmax size")?;
@@ -258,13 +349,22 @@ impl Kernel {
             let code = compile();
             hiprtcDestroyProgram(&mut program);
             let code = code?;
-            check(hipModuleLoadData(&mut kernel.module, code.as_ptr()), "load softmax")?;
-            check(hipModuleGetFunction(&mut kernel.function, kernel.module, c"softmax".as_ptr()),
-                  "resolve softmax")?;
-            check(hipModuleGetFunction(&mut kernel.expand, kernel.module, c"expand".as_ptr()),
-                  "resolve expand")?;
-            check(hipModuleGetFunction(&mut kernel.im2col, kernel.module, c"im2col".as_ptr()),
-                  "resolve im2col")?;
+            check(
+                hipModuleLoadData(&mut kernel.module, code.as_ptr()),
+                "load softmax",
+            )?;
+            check(
+                hipModuleGetFunction(&mut kernel.function, kernel.module, c"softmax".as_ptr()),
+                "resolve softmax",
+            )?;
+            check(
+                hipModuleGetFunction(&mut kernel.expand, kernel.module, c"expand".as_ptr()),
+                "resolve expand",
+            )?;
+            check(
+                hipModuleGetFunction(&mut kernel.im2col, kernel.module, c"im2col".as_ptr()),
+                "resolve im2col",
+            )?;
         }
         eprintln!("ROCm tiled F32 attention enabled");
         Ok(kernel)
@@ -275,17 +375,40 @@ impl Kernel {
         let mut dst_ptr = dst.data;
         let mut count = u32::try_from(len).map_err(|_| Error::Msg("oversized weight".into()))?;
         let mut args = [
-            (&mut src_ptr as *mut *mut f32).cast(), (&mut dst_ptr as *mut *mut f32).cast(),
+            (&mut src_ptr as *mut *mut f32).cast(),
+            (&mut dst_ptr as *mut *mut f32).cast(),
             (&mut count as *mut u32).cast(),
         ];
         // SAFETY: both buffers cover count elements and the following GEMM
         // uses the same ordered default HIP stream. No activation rounding.
-        check(unsafe { hipModuleLaunchKernel(self.expand, count.div_ceil(256), 1, 1, 256, 1, 1,
-            0, null_mut(), args.as_mut_ptr(), null_mut()) }, "expand BF16")
+        check(
+            unsafe {
+                hipModuleLaunchKernel(
+                    self.expand,
+                    count.div_ceil(256),
+                    1,
+                    1,
+                    256,
+                    1,
+                    1,
+                    0,
+                    null_mut(),
+                    args.as_mut_ptr(),
+                    null_mut(),
+                )
+            },
+            "expand BF16",
+        )
     }
 
     fn run(
-        &self, ctx: &Context, q: &Tensor, k: &Tensor, v: &Tensor, causal: bool, rows: usize,
+        &self,
+        ctx: &Context,
+        q: &Tensor,
+        k: &Tensor,
+        v: &Tensor,
+        causal: bool,
+        rows: usize,
     ) -> Result<Tensor> {
         let (n, heads, d) = q.dims3()?;
         let kv = k.dim(1)?;
@@ -321,34 +444,95 @@ impl Kernel {
             for h in 0..heads {
                 if h % (heads / kv) == 0 {
                     let off = (h / (heads / kv)) * plane;
-                    check(hipMemcpy(keys, k[off..].as_ptr(), plane * 4, 1), "attention K")?;
-                    check(hipMemcpy(values, v[off..].as_ptr(), plane * 4, 1), "attention V")?;
+                    check(
+                        hipMemcpy(keys, k[off..].as_ptr(), plane * 4, 1),
+                        "attention K",
+                    )?;
+                    check(
+                        hipMemcpy(values, v[off..].as_ptr(), plane * 4, 1),
+                        "attention V",
+                    )?;
                 }
                 for start in (0..n).step_by(rows) {
                     let count = rows.min(n - start);
                     let off = h * plane + start * d;
                     let bytes = count * d * 4;
-                    check(hipMemcpy(queries, q[off..].as_ptr(), bytes, 1), "attention Q")?;
-                    check(rocblas_sgemm(ctx.handle, 112, 111, tokens, count as i32, width,
-                                        &scale, keys, width, queries, width, &0., scores, tokens),
-                          "attention scores")?;
+                    check(
+                        hipMemcpy(queries, q[off..].as_ptr(), bytes, 1),
+                        "attention Q",
+                    )?;
+                    check(
+                        rocblas_sgemm(
+                            ctx.handle,
+                            112,
+                            111,
+                            tokens,
+                            count as i32,
+                            width,
+                            &scale,
+                            keys,
+                            width,
+                            queries,
+                            width,
+                            &0.,
+                            scores,
+                            tokens,
+                        ),
+                        "attention scores",
+                    )?;
                     let mut first = if causal { start as i32 } else { -1 };
                     let mut len = tokens;
                     let mut params = [
-                        (&raw mut scores).cast(), (&raw mut len).cast(), (&raw mut first).cast(),
+                        (&raw mut scores).cast(),
+                        (&raw mut len).cast(),
+                        (&raw mut first).cast(),
                     ];
-                    check(hipModuleLaunchKernel(self.function, count as u32, 1, 1, 256, 1, 1,
-                                                0, null_mut(), params.as_mut_ptr(), null_mut()),
-                          "attention softmax")?;
-                    check(rocblas_sgemm(ctx.handle, 111, 111, width, count as i32, tokens,
-                                        &1., values, width, scores, tokens, &0., output, width),
-                          "attention values")?;
-                    check(hipMemcpy(out[off..].as_mut_ptr(), output, bytes, 2), "attention D2H")?;
+                    check(
+                        hipModuleLaunchKernel(
+                            self.function,
+                            count as u32,
+                            1,
+                            1,
+                            256,
+                            1,
+                            1,
+                            0,
+                            null_mut(),
+                            params.as_mut_ptr(),
+                            null_mut(),
+                        ),
+                        "attention softmax",
+                    )?;
+                    check(
+                        rocblas_sgemm(
+                            ctx.handle,
+                            111,
+                            111,
+                            width,
+                            count as i32,
+                            tokens,
+                            &1.,
+                            values,
+                            width,
+                            scores,
+                            tokens,
+                            &0.,
+                            output,
+                            width,
+                        ),
+                        "attention values",
+                    )?;
+                    check(
+                        hipMemcpy(out[off..].as_mut_ptr(), output, bytes, 2),
+                        "attention D2H",
+                    )?;
                 }
             }
         }
         Tensor::from_vec(out, (heads, n, d), &Device::Cpu)?
-            .transpose(0, 1)?.contiguous()?.flatten_from(1)
+            .transpose(0, 1)?
+            .contiguous()?
+            .flatten_from(1)
     }
 }
 
@@ -364,7 +548,10 @@ thread_local! {
 pub fn vae_conv(vb: &candle_nn::VarBuilder<'_>, x: &Tensor, k: usize) -> Result<Option<Tensor>> {
     let (batch, channels, h, w) = x.dims4()?;
     let budget = super::projection_budget();
-    if k != 3 || batch != 1 || budget == 0 || x.dtype() != candle_core::DType::F32
+    if k != 3
+        || batch != 1
+        || budget == 0
+        || x.dtype() != candle_core::DType::F32
         || std::env::var_os("ARCANA_Q4_ROCM").as_deref() != Some("1".as_ref())
         || std::env::var_os("ARCANA_Q4_PACKED_ONLY").is_some()
     {
@@ -375,53 +562,95 @@ pub fn vae_conv(vb: &candle_nn::VarBuilder<'_>, x: &Tensor, k: usize) -> Result<
     let pixels = h * w;
     let inner = channels * 9;
     let tile = pixels.min(8192);
-    if tile == 0 || out == 0 || inner == 0 || inner > 65535
+    if tile == 0
+        || out == 0
+        || inner == 0
+        || inner > 65535
         || pixels > i32::MAX as usize / channels.max(out)
         || (x.elem_count() + out * pixels + inner * (out + tile)) * 4 > budget
     {
         return Ok(None);
     }
-    STATE.with(|state| KERNEL.with(|kernel| {
-        let mut state = state.borrow_mut();
-        let kernel = kernel.borrow();
-        let (Some(ctx), Some(kernel)) = (state.as_mut(), kernel.as_ref()) else {
-            return Ok(None);
-        };
-        let mut weights = Buffer::default();
-        weights.upload(&vb.get((out, channels, 3, 3), "weight")?)?;
-        ctx.input.upload(x)?;
-        ctx.output.reserve(out * pixels)?;
-        ctx.overflow.reserve(inner * tile)?;
-        for first in (0..pixels).step_by(tile) {
-            let n = (pixels - first).min(tile);
-            let mut src = ctx.input.data;
-            let mut dst = ctx.overflow.data;
-            let mut sizes = [h as i32, w as i32, first as i32, n as i32];
-            let mut args = [
-                (&mut src as *mut *mut f32).cast(), (&mut dst as *mut *mut f32).cast(),
-                (&mut sizes[0] as *mut i32).cast(), (&mut sizes[1] as *mut i32).cast(),
-                (&mut sizes[2] as *mut i32).cast(), (&mut sizes[3] as *mut i32).cast(),
-            ];
-            // SAFETY: one row per channel/kernel position, zero padded at
-            // boundaries. Column-major C is a view of this tile in NCHW.
-            unsafe {
-                check(hipModuleLaunchKernel(kernel.im2col, n.div_ceil(256) as u32, inner as u32, 1,
-                    256, 1, 1, 0, null_mut(), args.as_mut_ptr(), null_mut()), "VAE im2col")?;
-                check(rocblas_sgemm(ctx.handle, 111, 111, n as i32, out as i32, inner as i32,
-                    &1., dst, n as i32, weights.data, inner as i32, &0.,
-                    ctx.output.data.add(first), pixels as i32), "VAE convolution")?;
+    STATE.with(|state| {
+        KERNEL.with(|kernel| {
+            let mut state = state.borrow_mut();
+            let kernel = kernel.borrow();
+            let (Some(ctx), Some(kernel)) = (state.as_mut(), kernel.as_ref()) else {
+                return Ok(None);
+            };
+            let mut weights = Buffer::default();
+            weights.upload(&vb.get((out, channels, 3, 3), "weight")?)?;
+            ctx.input.upload(x)?;
+            ctx.output.reserve(out * pixels)?;
+            ctx.overflow.reserve(inner * tile)?;
+            for first in (0..pixels).step_by(tile) {
+                let n = (pixels - first).min(tile);
+                let mut src = ctx.input.data;
+                let mut dst = ctx.overflow.data;
+                let mut sizes = [h as i32, w as i32, first as i32, n as i32];
+                let mut args = [
+                    (&mut src as *mut *mut f32).cast(),
+                    (&mut dst as *mut *mut f32).cast(),
+                    (&mut sizes[0] as *mut i32).cast(),
+                    (&mut sizes[1] as *mut i32).cast(),
+                    (&mut sizes[2] as *mut i32).cast(),
+                    (&mut sizes[3] as *mut i32).cast(),
+                ];
+                // SAFETY: one row per channel/kernel position, zero padded at
+                // boundaries. Column-major C is a view of this tile in NCHW.
+                unsafe {
+                    check(
+                        hipModuleLaunchKernel(
+                            kernel.im2col,
+                            n.div_ceil(256) as u32,
+                            inner as u32,
+                            1,
+                            256,
+                            1,
+                            1,
+                            0,
+                            null_mut(),
+                            args.as_mut_ptr(),
+                            null_mut(),
+                        ),
+                        "VAE im2col",
+                    )?;
+                    check(
+                        rocblas_sgemm(
+                            ctx.handle,
+                            111,
+                            111,
+                            n as i32,
+                            out as i32,
+                            inner as i32,
+                            &1.,
+                            dst,
+                            n as i32,
+                            weights.data,
+                            inner as i32,
+                            &0.,
+                            ctx.output.data.add(first),
+                            pixels as i32,
+                        ),
+                        "VAE convolution",
+                    )?;
+                }
             }
-        }
-        let mut data = vec![0f32; out * pixels];
-        // SAFETY: synchronous copy of the entire initialized output.
-        check(unsafe { hipMemcpy(data.as_mut_ptr(), ctx.output.data, data.len() * 4, 2) }, "VAE result")?;
-        let y = Tensor::from_vec(data, (1, out, h, w), &Device::Cpu)?;
-        Ok(Some(y.broadcast_add(&bias.reshape((1, out, 1, 1))?)?))
-    }))
+            let mut data = vec![0f32; out * pixels];
+            // SAFETY: synchronous copy of the entire initialized output.
+            check(
+                unsafe { hipMemcpy(data.as_mut_ptr(), ctx.output.data, data.len() * 4, 2) },
+                "VAE result",
+            )?;
+            let y = Tensor::from_vec(data, (1, out, h, w), &Device::Cpu)?;
+            Ok(Some(y.broadcast_add(&bias.reshape((1, out, 1, 1))?)?))
+        })
+    })
 }
 
 pub fn attention(q: &Tensor, k: &Tensor, v: &Tensor, causal: bool) -> Result<Option<Tensor>> {
-    if super::projection_budget() == 0 || std::env::var_os("ARCANA_Q4_ROCM").as_deref() != Some("1".as_ref())
+    if super::projection_budget() == 0
+        || std::env::var_os("ARCANA_Q4_ROCM").as_deref() != Some("1".as_ref())
         || std::env::var_os("ARCANA_Q4_PACKED_ONLY").is_some()
     {
         return Ok(None);
@@ -429,10 +658,17 @@ pub fn attention(q: &Tensor, k: &Tensor, v: &Tensor, causal: bool) -> Result<Opt
     let (n, heads, d) = q.dims3()?;
     let kv = k.dim(1)?;
     const LIMIT: usize = 128 * 1024 * 1024 / size_of::<f32>();
-    if n == 0 || d == 0 || kv == 0 || !heads.is_multiple_of(kv)
-        || k.dims3()? != (n, kv, d) || v.dims() != k.dims()
-        || [q, k, v].iter().any(|x| x.dtype() != candle_core::DType::F32 || !x.device().is_cpu())
-        || heads == 0 || n.saturating_mul(d) >= LIMIT / 2
+    if n == 0
+        || d == 0
+        || kv == 0
+        || !heads.is_multiple_of(kv)
+        || k.dims3()? != (n, kv, d)
+        || v.dims() != k.dims()
+        || [q, k, v]
+            .iter()
+            .any(|x| x.dtype() != candle_core::DType::F32 || !x.device().is_cpu())
+        || heads == 0
+        || n.saturating_mul(d) >= LIMIT / 2
         || n.saturating_mul(heads).saturating_mul(d) > i32::MAX as usize
     {
         return Ok(None);
@@ -443,10 +679,15 @@ pub fn attention(q: &Tensor, k: &Tensor, v: &Tensor, causal: bool) -> Result<Opt
     }
     STATE.with(|state| {
         let state = state.borrow();
-        let Some(ctx) = state.as_ref() else { return Ok(None) };
+        let Some(ctx) = state.as_ref() else {
+            return Ok(None);
+        };
         KERNEL.with(|kernel| {
-            kernel.borrow().as_ref()
-                .map(|kfn| kfn.run(ctx, q, k, v, causal, rows)).transpose()
+            kernel
+                .borrow()
+                .as_ref()
+                .map(|kfn| kfn.run(ctx, q, k, v, causal, rows))
+                .transpose()
         })
     })
 }
@@ -471,20 +712,31 @@ fn rocm_projection_and_tiled_convolution_match_cpu() -> Result<()> {
             ("proj.bias".into(), bias.clone()),
             ("conv.weight".into(), filters.clone()),
             ("conv.bias".into(), offset.clone()),
-        ].into_iter().collect(), candle_core::DType::F32, &Device::Cpu,
+        ]
+        .into_iter()
+        .collect(),
+        candle_core::DType::F32,
+        &Device::Cpu,
     );
     let expected = candle_nn::Linear::new(weights, Some(bias));
     let mut cache = DenseCache::default();
     for n in [3, 7] {
         let x = tensor(&[n, 64])?;
-        let y = cache.linear(&vb.pp("proj"), &x, true)?.expect("enable ARCANA_Q4_ROCM=1");
-        let diff = (y - expected.forward(&x)?)?.abs()?.max_all()?.to_scalar::<f32>()?;
+        let y = cache
+            .linear(&vb.pp("proj"), &x, true)?
+            .expect("enable ARCANA_Q4_ROCM=1");
+        let diff = (y - expected.forward(&x)?)?
+            .abs()?
+            .max_all()?
+            .to_scalar::<f32>()?;
         assert!(diff < 1e-5, "projection error {diff}");
     }
     drop(cache);
     let x = tensor(&[1, 4, 85, 97])?;
     let y = vae_conv(&vb.pp("conv"), &x, 3)?.expect("ROCm convolution unavailable");
-    let reference = x.conv2d(&filters, 1, 1, 1, 1)?.broadcast_add(&offset.reshape((1,8,1,1))?)?;
+    let reference = x
+        .conv2d(&filters, 1, 1, 1, 1)?
+        .broadcast_add(&offset.reshape((1, 8, 1, 1))?)?;
     let diff = (y - reference)?.abs()?.max_all()?.to_scalar::<f32>()?;
     assert!(diff < 1e-5, "convolution error {diff}");
     Ok(())
@@ -494,25 +746,38 @@ fn rocm_projection_and_tiled_convolution_match_cpu() -> Result<()> {
 #[ignore = "requires a ROCm device"]
 fn rocm_attention_matches_grouped_causal_and_joint_across_tiles() -> Result<()> {
     let mut ctx = Context::default();
-    check(unsafe { super::rocblas_create_handle(&mut ctx.handle) }, "init")?;
+    check(
+        unsafe { super::rocblas_create_handle(&mut ctx.handle) },
+        "init",
+    )?;
     let kernel = Kernel::compile()?;
     for (n, heads, kv, d, causal) in [(259, 4, 2, 128, true), (281, 2, 2, 256, false)] {
         let input = |h: usize, scale: f64| -> Result<Tensor> {
             (Tensor::arange(0f32, (n * h * d) as f32, &Device::Cpu)? * scale)?
-                .sin()?.reshape((n, h, d))
+                .sin()?
+                .reshape((n, h, d))
         };
         let (q, k, v) = (input(heads, 0.11)?, input(kv, 0.17)?, input(kv, 0.019)?);
         let actual = kernel.run(&ctx, &q, &k, &v, causal, 128)?;
         let expand = |x: &Tensor| -> Result<Tensor> {
-            x.transpose(0, 1)?.unsqueeze(1)?.broadcast_as((kv, heads / kv, n, d))?
-                .contiguous()?.reshape((heads, n, d))
+            x.transpose(0, 1)?
+                .unsqueeze(1)?
+                .broadcast_as((kv, heads / kv, n, d))?
+                .contiguous()?
+                .reshape((heads, n, d))
         };
-        let mut scores = (q.transpose(0, 1)?.contiguous()?.matmul(&expand(&k)?.t()?)? / (d as f64).sqrt())?;
+        let mut scores =
+            (q.transpose(0, 1)?.contiguous()?.matmul(&expand(&k)?.t()?)? / (d as f64).sqrt())?;
         if causal {
-            let mask = (0..n*n).map(|i| if i%n > i/n { f32::NEG_INFINITY } else { 0. }).collect::<Vec<_>>();
-            scores = scores.broadcast_add(&Tensor::from_vec(mask, (n,n), &Device::Cpu)?)?;
+            let mask = (0..n * n)
+                .map(|i| if i % n > i / n { f32::NEG_INFINITY } else { 0. })
+                .collect::<Vec<_>>();
+            scores = scores.broadcast_add(&Tensor::from_vec(mask, (n, n), &Device::Cpu)?)?;
         }
-        let expected = candle_nn::ops::softmax_last_dim(&scores)?.matmul(&expand(&v)?)?.transpose(0,1)?.reshape((n, heads*d))?;
+        let expected = candle_nn::ops::softmax_last_dim(&scores)?
+            .matmul(&expand(&v)?)?
+            .transpose(0, 1)?
+            .reshape((n, heads * d))?;
         let err = (actual - expected)?.abs()?.max_all()?.to_scalar::<f32>()?;
         eprintln!("ROCm attention causal={causal}: maximum absolute error {err}");
         assert!(err < 0.0001);
