@@ -1,6 +1,7 @@
 //! Local and daemon execution share the same package registry and device lease.
 //! Only trusted, installed manifests define arguments, paths and executables.
 use crate::memory::Budget;
+use sha2::{Digest, Sha256};
 use std::sync::Arc;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -118,6 +119,7 @@ enum Arg {
 
 struct Binding {
     exe: PathBuf,
+    binary_sha256: Option<String>,
     weights: Option<PathBuf>,
     session: Session,
     op: Operation,
@@ -138,6 +140,24 @@ fn simple(name: &str) -> bool {
 
 fn error(e: impl std::fmt::Display) -> String {
     e.to_string()
+}
+
+#[derive(Deserialize)]
+struct Provenance {
+    version: u32,
+    executable: String,
+    binary_sha256: String,
+    backend_sha256: String,
+    manifest_sha256: String,
+}
+
+fn verify_file(path: &Path, expected: &str) -> Result<(), String> {
+    let mut hash = Sha256::new();
+    std::io::copy(&mut fs::File::open(path).map_err(error)?, &mut hash).map_err(error)?;
+    if format!("{:x}", hash.finalize()) != expected {
+        return Err(format!("MAGE package digest mismatch: {}", path.display()));
+    }
+    Ok(())
 }
 
 impl Host {
@@ -163,7 +183,8 @@ impl Host {
             if !path.is_file() || dir.file_name().unwrap().to_string_lossy().starts_with('.') {
                 continue;
             }
-            let pkg: Package = serde_json::from_slice(&fs::read(&path).map_err(error)?)
+            let manifest = fs::read(&path).map_err(error)?;
+            let pkg: Package = serde_json::from_slice(&manifest)
                 .map_err(|e| format!("{}: {e}", path.display()))?;
             if pkg.version != 1 || !simple(&pkg.executable) {
                 return Err(format!("Invalid package {}", path.display()));
@@ -173,10 +194,26 @@ impl Host {
                 continue;
             }
             let backend = match fs::read_to_string(dir.join("backend")) {
-                Ok(v) => v.trim().to_owned(),
+                Ok(v) => v,
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => "auto".to_owned(),
                 Err(e) => return Err(error(e)),
             };
+            let binary_sha256 = match fs::read(dir.join("provenance.json")) {
+                Ok(bytes) => {
+                    let record: Provenance = serde_json::from_slice(&bytes).map_err(error)?;
+                    if record.version != 1 || record.executable != pkg.executable
+                        || record.manifest_sha256 != format!("{:x}", Sha256::digest(&manifest))
+                        || record.backend_sha256 != format!("{:x}", Sha256::digest(backend.as_bytes()))
+                    {
+                        return Err(format!("MAGE package metadata mismatch: {}", dir.display()));
+                    }
+                    Some(record.binary_sha256)
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound
+                    && (cfg!(debug_assertions) || env::var_os("MAGE_ALLOW_UNPINNED").as_deref() == Some(std::ffi::OsStr::new("1"))) => None,
+                Err(e) => return Err(format!("MAGE package provenance {}: {e}", dir.display())),
+            };
+            let backend = backend.trim().to_owned();
             for (name, op) in pkg.operations {
                 let weights = op.weights.unwrap_or(true).then(|| dir.join("weights"));
                 if weights.as_ref().is_some_and(|p| !p.exists()) {
@@ -184,6 +221,7 @@ impl Host {
                 }
                 let binding = Binding {
                     exe: exe.clone(),
+                    binary_sha256: binary_sha256.clone(),
                     weights,
                     session: Session::new(gib, backend.clone())?,
                     op,
@@ -214,6 +252,9 @@ impl Host {
         })?;
         let tmp = tempfile::tempdir().map_err(error)?;
         let dir = tmp.path().canonicalize().map_err(error)?;
+        if let Some(expected) = &binding.binary_sha256 {
+            verify_file(&binding.exe, expected)?;
+        }
         let mut cmd = Command::new(&binding.exe);
         let session = &binding.session;
         cmd.current_dir(&dir)
