@@ -1,6 +1,7 @@
 //! Local and daemon execution share the same package registry and device lease.
 //! Only trusted, installed manifests define arguments, paths and executables.
 use crate::memory::Budget;
+use std::sync::Arc;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
@@ -24,10 +25,11 @@ pub struct Job {
     pub inputs: Files,
 }
 
+#[derive(Clone)]
 pub struct Session {
     gib: u32,
     backend: String,
-    budget: Budget,
+    budget: Arc<Budget>,
 }
 
 impl Session {
@@ -36,6 +38,17 @@ impl Session {
     }
 
     pub fn enter() -> Result<Self, String> {
+        Self::current().cloned()
+    }
+
+    /// One lease per worker process, shared by model code and backend threads.
+    /// Host slots are independent and constructed explicitly via `new`.
+    pub fn current() -> Result<&'static Self, String> {
+        static SESSION: std::sync::OnceLock<Result<Session, String>> = std::sync::OnceLock::new();
+        SESSION.get_or_init(Self::from_env).as_ref().map_err(Clone::clone)
+    }
+
+    fn from_env() -> Result<Self, String> {
         let gib = match env::var("ARCANA_VRAM_GIB") {
             Ok(v) => v.parse().map_err(|_| "Invalid VRAM budget")?,
             Err(_) => 0,
@@ -59,7 +72,7 @@ impl Session {
         Ok(Self {
             gib,
             backend: if gib == 0 { "cpu".into() } else { backend },
-            budget: Budget::new(u64::from(gib) << 30),
+            budget: Arc::new(Budget::new(u64::from(gib) << 30)),
         })
     }
 
@@ -376,6 +389,28 @@ fn launch(
 ) -> Result<Vec<u8>, String> {
     #[cfg(unix)]
     std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::process::CommandExt;
+        let parent = std::process::id();
+        // SAFETY: only async-signal-safe syscall wrappers between fork and exec.
+        unsafe {
+            cmd.pre_exec(move || {
+                unsafe extern "C" {
+                    fn prctl(option: i32, ...) -> i32;
+                    fn getppid() -> i32;
+                }
+                // PR_SET_PDEATHSIG, SIGKILL. Also close the pre-prctl race.
+                if prctl(1, 9usize, 0usize, 0usize, 0usize) != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                if getppid() as u32 != parent {
+                    return Err(std::io::Error::from_raw_os_error(3));
+                }
+                Ok(())
+            });
+        }
+    }
     let mut child = cmd.spawn().map_err(error)?;
     let stdout = child.stdout.take().unwrap();
     let stderr = child.stderr.take().unwrap();
@@ -485,6 +520,14 @@ mod tests {
         assert!(tmp.path().read_dir().unwrap().next().is_none());
         job.inputs.remove("../escape");
         assert!(check(&job).unwrap().contains("out.png"));
+    }
+
+    #[test]
+    fn all_backend_threads_share_worker_lease() {
+        let session = Session::enter().unwrap();
+        std::thread::spawn(move || {
+            assert!(std::ptr::eq(session.budget(), Session::current().unwrap().budget()));
+        }).join().unwrap();
     }
 
     #[test]
