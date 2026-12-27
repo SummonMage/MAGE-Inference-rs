@@ -122,21 +122,42 @@ async fn sibling_catalogue_local_and_authenticated_v2() {
     assert!(!names.is_empty());
     assert_eq!(host.operations(), names);
 
+    let (client, mut daemon) = loopback(tmp.path(), &packages, 0).await;
+    assert_eq!(client.operations().await.unwrap(), names);
+
+    let cancel = AtomicBool::new(false);
+    for (name, op) in catalogue {
+        for enabled in [false, true] {
+            let (job, expected) = case(&name, &op, enabled);
+            let local = host.run(job.clone(), &cancel, &|_| {}).unwrap();
+            assert_eq!(local, expected, "{name}, options={enabled}");
+            let remote = client.run_operation(job, &cancel, &|_| {}).await.unwrap();
+            assert_eq!(remote, expected, "{name}, options={enabled}");
+            if !op["args"].as_array().unwrap().iter().any(Value::is_object) {
+                break;
+            }
+        }
+        println!("{name}: local and authenticated v2 passed");
+    }
+    daemon.kill().await.unwrap();
+}
+
+async fn loopback(tmp: &Path, packages: &Path, gib: u32) -> (Client, tokio::process::Child) {
     let bind = TcpListener::bind("127.0.0.1:0")
         .await
         .unwrap()
         .local_addr()
         .unwrap();
-    let config = tmp.path().join("config.toml");
+    let config = tmp.join("config.toml");
     let token = "catalogue-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
     fs::write(&config, format!(
-        "bind = \"{bind}\"\nstate_dir = {:?}\nqueue_capacity = 4\ntimeout_seconds = 30\nresult_ttl_seconds = 300\n[tokens]\ntest = \"{token}\"\n",
-        tmp.path().join("state")
+        "bind = \"{bind}\"\nstate_dir = {:?}\nqueue_capacity = 4\ntimeout_seconds = 86400\nresult_ttl_seconds = 300\n[tokens]\ntest = \"{token}\"\n",
+        tmp.join("state")
     )).unwrap();
-    let mut daemon = Command::new(env!("CARGO_BIN_EXE_mage-inference-server"))
+    let daemon = Command::new(env!("CARGO_BIN_EXE_mage-inference-server"))
         .arg(config)
         .env("MAGE_PACKAGES", packages)
-        .env("MAGE_VRAM_GIB", "0")
+        .env("MAGE_VRAM_GIB", gib.to_string())
         .kill_on_drop(true)
         .spawn()
         .unwrap();
@@ -156,21 +177,72 @@ async fn sibling_catalogue_local_and_authenticated_v2() {
             .await
             .is_err()
     );
-    assert_eq!(client.operations().await.unwrap(), names);
+    (client, daemon)
+}
 
-    let cancel = AtomicBool::new(false);
-    for (name, op) in catalogue {
-        for enabled in [false, true] {
-            let (job, expected) = case(&name, &op, enabled);
-            let local = host.run(job.clone(), &cancel, &|_| {}).unwrap();
-            assert_eq!(local, expected, "{name}, options={enabled}");
-            let remote = client.run_operation(job, &cancel, &|_| {}).await.unwrap();
-            assert_eq!(remote, expected, "{name}, options={enabled}");
-            if !op["args"].as_array().unwrap().iter().any(Value::is_object) {
-                break;
-            }
-        }
-        println!("{name}: local and authenticated v2 passed");
+#[tokio::test]
+#[ignore = "deploy/matrix.py supplies a real fixture, packages and fresh evidence directory"]
+async fn checkpoint_matrix() {
+    use std::{env, path::PathBuf, time::Instant};
+    let root = PathBuf::from(env::var_os("MAGE_CASE").unwrap());
+    let request: Value =
+        serde_json::from_slice(&fs::read(root.join("request.json")).unwrap()).unwrap();
+    let packages = PathBuf::from(env::var_os("MAGE_PACKAGES").unwrap());
+    let gib = env::var("MAGE_VRAM_GIB").unwrap().parse().unwrap();
+    let host = Host::load(&packages, gib).unwrap();
+    let mut job = Job {
+        operation: request["operation"].as_str().unwrap().into(),
+        params: request["params"].clone(),
+        inputs: Files::new(),
+    };
+    for item in fs::read_dir(root.join("inputs")).unwrap() {
+        let item = item.unwrap();
+        let name = item.file_name().into_string().unwrap();
+        job.inputs.insert(name, fs::read(item.path()).unwrap());
     }
-    daemon.kill().await.unwrap();
+    let tmp = tempfile::tempdir().unwrap();
+    let (client, mut daemon) = match env::var("MAGE_MATRIX_URL") {
+        Ok(url) => (
+            Client::new(&url, env::var("MAGE_MATRIX_TOKEN").unwrap()).unwrap(),
+            None,
+        ),
+        Err(_) => {
+            let (client, daemon) = loopback(tmp.path(), &packages, gib).await;
+            (client, Some(daemon))
+        }
+    };
+    let remote = client.operations().await.unwrap();
+    let local = host.operations();
+    fs::write(
+        root.join("capabilities.json"),
+        json!({"local": local, "remote": remote}).to_string(),
+    )
+    .unwrap();
+    assert!(remote.contains(&job.operation) && local.contains(&job.operation));
+    let cancel = AtomicBool::new(false);
+    for n in 0..request["runs"].as_u64().unwrap() {
+        for mode in ["local", "remote"] {
+            let dir = root.join(format!("{mode}-{n}"));
+            fs::create_dir(&dir).unwrap();
+            let start = Instant::now();
+            let status = |msg: String| println!("{mode}-{n} {:?}: {msg}", start.elapsed());
+            let result = if mode == "local" {
+                host.run(job.clone(), &cancel, &status).unwrap()
+            } else {
+                client
+                    .run_operation(job.clone(), &cancel, &status)
+                    .await
+                    .unwrap()
+            };
+            let elapsed = start.elapsed().as_secs_f64();
+            for (name, bytes) in result {
+                fs::write(dir.join(name), bytes).unwrap();
+            }
+            let timing = root.join(format!("{mode}-{n}.seconds"));
+            fs::write(timing, elapsed.to_string()).unwrap();
+        }
+    }
+    if let Some(child) = &mut daemon {
+        child.kill().await.unwrap();
+    }
 }
