@@ -1,0 +1,24 @@
+# Install with mode 0600, owned by the service account. Replace all example paths and the token.
+bind = "127.0.0.1:8710"
+state_dir = "/var/lib/mage-inference"
+queue_capacity = 8
+timeout_seconds = 1800
+result_ttl_seconds = 86400
+
+[tokens]
+# Generate a separate token for every owner, e.g. `openssl rand -hex 32`.
+# studio = "REPLACE_WITH_64_RANDOM_HEX_CHARACTERS"
+
+[ideogram]
+executable = "/opt/mage-inference/bin/ideogram"
+weights = "/opt/mage-inference/models/ideogram"
+worker_revision = "811e26ccc687ea60e1ff7a3c958f03e9438253bd"
+weights_identity = "ideogram-ai/Ideogram-4.6-dev@3293483fef40536b15b2edbb9696ecb870432493"
+backend = "rocm"
+gpu_index = 0
+vram_cap_gib = 14
+vram_reserve_gib = 2
+# Map this to the same physical GPU as gpu_index. Use the corresponding PCI sysfs directory.
+drm_device = "/sys/class/drm/card1/device"
+# Use only when VRAM telemetry is unavailable; cap this conservatively for the device.
+# fallback_budget_gib = 10

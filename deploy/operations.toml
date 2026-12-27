@@ -1,0 +1,78 @@
+# Known paths in Arcana 80571873e2800ae87bfaafa47ebe01407b50eb74.
+# Port rows inherit package owner and source revision from generators.lock.
+# These are baseline interfaces, not advertised MAGE package schemas.
+[ports]
+TripoSr = ["triposr.mesh", "triposr", "image -> glb"]
+TripoSf = ["triposf.mesh", "triposf", "image or mesh -> glb"]
+PartCrafter = ["partcrafter.mesh", "partcrafter", "image -> glb"]
+DirectS2 = ["direct3d-s2.mesh", "direct3d-s2", "image -> glb"]
+TrellisTexture = ["trellis.texture", "trellis-texture", "image + mesh -> glb"]
+DirectTexture = ["direct3d-v3.texture", "direct3d-v3-texture", "image + mesh -> glb"]
+TripoBake = ["triposr.bake", "triposr", "image + mesh -> glb"]
+Ideogram = ["ideogram.generate", "ideogram", "text -> png"]
+OpenMoss = ["openmoss.generate", "openmoss", "text -> image"]
+ZImage = ["z-image.generate", "z-image", "text -> image"]
+Wan = ["wan22.generate", "wan22", "text or image -> video"]
+Ltx = ["ltx-video.generate", "ltx-video", "text or image -> video"]
+MossSound = ["moss-soundeffect.generate", "moss-soundeffect", "text -> audio"]
+Dasheng = ["dasheng-audiogen.generate", "dasheng-audiogen", "text -> audio"]
+Qwen = ["qwen3-vl.review", "qwen3-vl", "text + images -> structured review"]
+
+# Each group has a source anchor; stages share their parent invocation.
+# An anchor proves the path is known, not that its implementation has migrated.
+[[direct]]
+path = "windowed/trellis_generate.rs"
+anchor = "trellis.mesh"
+operations = ["trellis.mesh", "trellis.dinov3", "trellis.sparse-flow", "trellis.sparse-decode", "trellis.shape-flow-512", "trellis.shape-decode", "trellis.shape-flow-1024"]
+
+[[direct]]
+path = "windowed/trellis_generate.rs"
+anchor = "triposg.mesh"
+operations = ["triposg.mesh"]
+
+[[direct]]
+path = "windowed/trellis_generate.rs"
+anchor = "direct3d-v3.refine"
+operations = ["direct3d-v3.refine", "direct3d-v3.dinov3", "direct3d-v3.shape"]
+
+[[direct]]
+path = "windowed/trellis_generate.rs"
+anchor = "Qwen3-VL · Reviewing rendered views"
+operations = ["qwen3-vl.auto-review"]
+
+[[direct]]
+path = "windowed/modeling_examples.rs"
+anchor = "minilm.embed"
+operations = ["minilm.embed"]
+
+[[direct]]
+path = "windowed/trellis_background.rs"
+anchor = "u2netp.segment"
+operations = ["u2netp.segment"]
+
+[[direct]]
+path = "hunyuan_pipeline.rs"
+anchor = "hunyuan3d.mesh"
+operations = ["hunyuan3d.mesh", "hunyuan3d.condition", "hunyuan3d.denoise", "hunyuan3d.vae-kv", "hunyuan3d.vae-query"]
+
+[[direct]]
+path = "windowed/author.rs"
+anchor = "settings::mage_command(bin)"
+operations = ["mage.author", "mage.chat"]
+
+# Studio delegates to MAGE Agent. These are configurable inference routes, not
+# pinned checkpoints: a provider name does not identify the model or weights.
+[[agent]]
+path = "src/providers/registry.rs"
+anchor = '"ollama"'
+operations = ["mage.provider.ollama"]
+
+[[agent]]
+path = "src/providers/registry.rs"
+anchor = '"lmstudio"'
+operations = ["mage.provider.lmstudio"]
+
+[[agent]]
+path = "evals/run.sh"
+anchor = '"$mage" -C "$dir" run -m "$model"'
+operations = ["mage.evaluate"]

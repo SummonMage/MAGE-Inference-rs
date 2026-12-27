@@ -1,0 +1,31 @@
+[Unit]
+Description=MAGE standalone Ideogram inference
+After=network.target
+
+[Service]
+Type=simple
+User=mage-inference
+Group=mage-inference
+# Adapt these groups to /dev/kfd and the selected render node on this host.
+SupplementaryGroups=render video
+UMask=0077
+StateDirectory=mage-inference
+StateDirectoryMode=0700
+WorkingDirectory=/var/lib/mage-inference
+ExecStart=/usr/local/bin/mage-inference-server /etc/mage-inference/server.toml
+Restart=on-failure
+RestartSec=3s
+KillMode=control-group
+TimeoutStopSec=15s
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+IPAddressDeny=any
+IPAddressAllow=localhost
+
+[Install]
+WantedBy=multi-user.target

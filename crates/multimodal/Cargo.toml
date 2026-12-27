@@ -1,0 +1,13 @@
+[package]
+name = "mage-inference-multimodal"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+# Keep the mistralrs dependency graph out of the runtime workspace.
+[workspace]
+
+[dependencies]
+anyhow = "1"
+mage-inference = { path = "../.." }
+mistralrs = { version = "0.8.1", default-features = false }

@@ -47,6 +47,7 @@ pub struct Vulkan {
     q4_tiled: wgpu::ComputePipeline,
     attention: Attention,
     local_heap_bytes: u64,
+    projection_budget: crate::memory::Budget,
 }
 
 impl Vulkan {
@@ -112,6 +113,14 @@ impl Vulkan {
         let request = |enable| {
             pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
                 label: Some("MAGE Inference Vulkan"),
+                required_limits: wgpu::Limits {
+                    max_storage_buffer_binding_size: adapter
+                        .limits()
+                        .max_storage_buffer_binding_size
+                        .min(1 << 30),
+                    max_buffer_size: adapter.limits().max_buffer_size.min(1 << 30),
+                    ..Default::default()
+                },
                 required_features: if enable {
                     matrix
                 } else {
@@ -165,6 +174,11 @@ impl Vulkan {
             q4_tiled,
             attention,
             local_heap_bytes,
+            projection_budget: crate::memory::Budget::new(
+                crate::runtime::Session::current_gib()
+                    .map(|gib| u64::from(gib) << 30)
+                    .unwrap_or(u64::MAX),
+            ),
         })
     }
 
@@ -183,6 +197,20 @@ impl Vulkan {
     /// Size of the largest device-local Vulkan memory heap, or zero if unavailable.
     pub fn local_heap_bytes(&self) -> u64 {
         self.local_heap_bytes
+    }
+
+    /// Limit the combined logical buffer sizes of concurrent `project` calls.
+    /// This does not include driver overhead, attention, or custom allocations.
+    pub fn with_projection_budget(mut self, bytes: u64) -> Self {
+        let limit = crate::runtime::Session::current_gib()
+            .map(|gib| bytes.min(u64::from(gib) << 30))
+            .unwrap_or(bytes);
+        self.projection_budget = crate::memory::Budget::new(limit);
+        self
+    }
+
+    pub fn projection_memory(&self) -> crate::memory::Usage {
+        self.projection_budget.usage()
     }
 
     pub fn attention(
@@ -232,6 +260,16 @@ impl Vulkan {
                 ));
             }
         }
+        // create_buffer_init pads uploads to COPY_BUFFER_ALIGNMENT.
+        let upload = |bytes: u64| bytes.next_multiple_of(wgpu::COPY_BUFFER_ALIGNMENT);
+        let reserved_bytes = upload(matrix.bytes().len() as u64)
+            + upload(size_of_val(x) as u64)
+            + upload(size_of::<[u32; 3]>() as u64)
+            + output_bytes * 2;
+        let _reservation = self
+            .projection_budget
+            .reserve(reserved_bytes)
+            .map_err(io::Error::other)?;
         let storage = wgpu::BufferUsages::STORAGE;
         let input = |label, contents, usage| {
             self.device
@@ -308,6 +346,40 @@ impl Vulkan {
 
 trait EnumerateBindings<'a, const N: usize> {
     fn map_with_index(self) -> [wgpu::BindGroupEntry<'a>; N];
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    #[ignore = "requires a hardware Vulkan device"]
+    fn projection_budget_on_gpu() -> io::Result<()> {
+        let mut weights = [0x99; 18];
+        weights[..2].copy_from_slice(&[0, 0x3c]);
+        let matrix = Matrix::new(&weights, 32, 1)?;
+        let input = [1.0; 32];
+        // 20 bytes of padded weights, 128 activations, 12 params, 8 result/readback.
+        let gpu = Vulkan::open(None, false)?.with_projection_budget(167);
+        eprintln!("Vulkan adapter: {}", gpu.info().name);
+        let error = gpu.project(&matrix, &input).unwrap_err();
+        let exhausted = error
+            .get_ref()
+            .and_then(|err| err.downcast_ref::<crate::memory::Exhausted>())
+            .expect("projection rejected by its allocation budget");
+        assert_eq!((exhausted.requested, exhausted.available), (168, 167));
+        assert_eq!(gpu.projection_memory(), crate::memory::Usage::default());
+
+        let gpu = gpu.with_projection_budget(168);
+        for _ in 0..2 {
+            assert_eq!(gpu.project(&matrix, &input)?, matrix.project(&input)?);
+            assert_eq!(
+                gpu.projection_memory(),
+                crate::memory::Usage { live: 0, peak: 168 }
+            );
+        }
+        Ok(())
+    }
 }
 
 impl<'a, const N: usize> EnumerateBindings<'a, N> for [&'a wgpu::Buffer; N] {

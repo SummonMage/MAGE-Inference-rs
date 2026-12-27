@@ -1,7 +1,10 @@
 # MAGE-Inference-rs
 
-Shared Rust inference primitives used by TRELLIS.2-rs and TripoSG-rs.
-Check out all three repositories as siblings for local development.
+Shared local and headless inference runtime for Arcana. Install model
+[packages](deploy/PACKAGES.md) on the execution machine. The same registry,
+device lease, argument validation and isolated worker runner serve local
+callers and the [authenticated v2 server](crates/server/README.md).
+Model architectures and package descriptors live in the model repositories.
 
 ```toml
 [dependencies]
@@ -32,3 +35,7 @@ cargo test --locked --all-features
 # Hardware Vulkan parity check
 cargo test --locked --all-features vulkan_matches_reference -- --ignored
 ```
+
+For the current headless Ideogram service and Arcana Studio setup, see the
+[Ideogram v1 guide](IDEOGRAM_V1.md). For the shared runtime and full-catalogue rollout,
+see the [standalone inference plan](STANDALONE_INFERENCE.md).

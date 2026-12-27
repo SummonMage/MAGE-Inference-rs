@@ -1,0 +1,9 @@
+bind = "127.0.0.1:9080"
+state_dir = "/var/lib/mage-inference"
+queue_capacity = 4
+timeout_seconds = 1800
+result_ttl_seconds = 3600
+
+[tokens]
+# Replace with a unique secret generated with openssl rand -hex 32.
+studio = "REPLACE_ME"

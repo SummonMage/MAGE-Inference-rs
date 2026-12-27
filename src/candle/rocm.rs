@@ -116,10 +116,7 @@ impl Drop for Context {
 
 fn projection_budget() -> usize {
     // Leave space for the rocBLAS handle and scratch allocations.
-    let gib = std::env::var("ARCANA_VRAM_GIB")
-        .ok()
-        .and_then(|s| s.parse::<usize>().ok())
-        .unwrap_or(4);
+    let gib = crate::runtime::Session::current_gib().unwrap_or(4) as usize;
     gib.saturating_mul(1 << 30).saturating_sub(256 << 20)
 }
 

@@ -1,0 +1,144 @@
+//! Execution of frozen projections for packages using Candle 0.9.
+//! Keep activations on their native device. Only large, aligned CPU weights
+//! are eligible for optional packing; never keep a second dense copy.
+use candle_core::{
+    DType, Module, Result, Tensor,
+    quantized::{GgmlDType, QMatMul, QTensor},
+};
+use candle_nn_09::{Linear as Dense, VarBuilder};
+use std::sync::{Arc, OnceLock};
+
+pub fn enabled() -> bool {
+    std::env::var_os("ARCANA_GENERATOR_Q4").as_deref() == Some("1".as_ref())
+}
+
+#[derive(Clone, Debug)]
+pub struct Linear {
+    dense: Arc<OnceLock<Tensor>>,
+    bias: Option<Tensor>,
+    packed: Option<QMatMul>,
+    dtype: DType,
+}
+
+impl Linear {
+    pub fn new(weight: Tensor, bias: Option<Tensor>) -> Self {
+        Self::build(weight, bias, enabled())
+    }
+
+    fn build(weight: Tensor, bias: Option<Tensor>, pack: bool) -> Self {
+        let dtype = weight.dtype();
+        let packed = if pack
+            && weight.device().is_cpu()
+            && matches!(dtype, DType::F32 | DType::F16 | DType::BF16)
+            && matches!(weight.dims(), [n,k] if *n >= 256 && *k >= 256 && k % 32 == 0)
+        {
+            weight
+                .contiguous()
+                .and_then(|w| QTensor::quantize(&w, GgmlDType::Q4_0))
+                .map(|w| QMatMul::QTensor(Arc::new(w)))
+                .ok()
+        } else {
+            None
+        };
+        let dense = if packed.is_none() {
+            OnceLock::from(weight)
+        } else {
+            OnceLock::new()
+        };
+        Self {
+            dense: Arc::new(dense),
+            bias,
+            packed,
+            dtype,
+        }
+    }
+
+    pub fn is_packed(&self) -> bool {
+        self.packed.is_some()
+    }
+
+    pub fn weight(&self) -> &Tensor {
+        self.dense.get_or_init(|| {
+            let Some(QMatMul::QTensor(w)) = &self.packed else {
+                unreachable!()
+            };
+            w.dequantize(&w.device())
+                .and_then(|t| t.to_dtype(self.dtype))
+                .expect("materializing a validated CPU projection")
+        })
+    }
+
+    pub fn bias(&self) -> Option<&Tensor> {
+        self.bias.as_ref()
+    }
+}
+
+impl From<Dense> for Linear {
+    fn from(value: Dense) -> Self {
+        Self::new(value.weight().clone(), value.bias().cloned())
+    }
+}
+
+impl Module for Linear {
+    fn forward(&self, x: &Tensor) -> Result<Tensor> {
+        let Some(op) = self.packed.as_ref() else {
+            return Dense::new(self.weight().clone(), self.bias.clone()).forward(x);
+        };
+        let mut dims = x.dims().to_vec();
+        let width = dims
+            .last_mut()
+            .ok_or_else(|| candle_core::Error::Msg("scalar input".into()))?;
+        let flat = x
+            .contiguous()?
+            .reshape(((), *width))?
+            .to_dtype(DType::F32)?;
+        let y = op.forward(&flat)?.to_dtype(x.dtype())?;
+        *width = y.dim(1)?;
+        let y = y.reshape(dims)?;
+        match &self.bias {
+            Some(b) => y.broadcast_add(b),
+            None => Ok(y),
+        }
+    }
+}
+
+pub fn linear(i: usize, o: usize, vb: VarBuilder) -> Result<Linear> {
+    candle_nn_09::linear(i, o, vb).map(Into::into)
+}
+pub fn linear_no_bias(i: usize, o: usize, vb: VarBuilder) -> Result<Linear> {
+    candle_nn_09::linear_no_bias(i, o, vb).map(Into::into)
+}
+pub fn linear_b(i: usize, o: usize, bias: bool, vb: VarBuilder) -> Result<Linear> {
+    candle_nn_09::linear_b(i, o, bias, vb).map(Into::into)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn packed_preserves_shape_and_bias() -> Result<()> {
+        let cpu = &candle_core::Device::Cpu;
+        let x = Tensor::ones((1, 2, 256), DType::F32, cpu)?;
+        for pack in [false, true] {
+            let layer = Linear::build(
+                Tensor::ones((256, 256), DType::F32, cpu)?,
+                Some(Tensor::ones(256, DType::F32, cpu)?),
+                pack,
+            );
+            assert_eq!(layer.is_packed(), pack);
+            let y = layer.forward(&x)?;
+            assert_eq!(y.dims(), &[1, 2, 256]);
+            // Q4 dot products also quantize activations into Q8 blocks.
+            let tolerance = if pack { 0.25 } else { 0.01 };
+            assert!(
+                y.flatten_all()?
+                    .to_vec1::<f32>()?
+                    .iter()
+                    .all(|x| (*x - 257.).abs() < tolerance)
+            );
+        }
+        Ok(())
+    }
+}
+
+pub mod strict;
