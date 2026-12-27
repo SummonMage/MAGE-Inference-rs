@@ -1,6 +1,7 @@
 //! Local and daemon execution share the same package registry and device lease.
 //! Only trusted, installed manifests define arguments, paths and executables.
 use crate::memory::Budget;
+pub mod trace;
 use sha2::{Digest, Sha256};
 use std::sync::Arc;
 use serde::{Deserialize, Serialize};
@@ -319,7 +320,7 @@ impl Host {
             .reserve(u64::from(session.gib) << 30)
             .map_err(error)?;
         status(format!("Running {}", job.operation));
-        let stdout = launch(cmd, cancel, status)?;
+        let stdout = launch(cmd, cancel, status, session)?;
         let mut remaining = (512usize << 20) - stdout.len();
         let mut files = Files::from([("stdout".into(), stdout)]);
         for name in outputs {
@@ -427,6 +428,7 @@ fn launch(
     mut cmd: Command,
     cancel: &AtomicBool,
     status: &dyn Fn(String),
+    session: &Session,
 ) -> Result<Vec<u8>, String> {
     #[cfg(unix)]
     std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
@@ -452,7 +454,12 @@ fn launch(
             });
         }
     }
+    let tracing = env::var("MAGE_TRACE").as_deref() == Ok("1");
+    if tracing {
+        cmd.env("MAGE_TRACE", "1");
+    }
     let mut child = cmd.spawn().map_err(error)?;
+    let mut monitor = tracing.then(|| trace::Monitor::new(child.id()));
     let stdout = child.stdout.take().unwrap();
     let stderr = child.stderr.take().unwrap();
     let output = thread::spawn(move || {
@@ -465,8 +472,11 @@ fn launch(
     let (tx, rx) = std::sync::mpsc::sync_channel(128);
     let logs = thread::spawn(move || {
         let mut tail = String::new();
+        let mut counters = trace::Counters::default();
         for line in BufReader::new(stderr).lines().map_while(Result::ok) {
-            if let Some(record) = line.strip_prefix("ARCANA_PROGRESS|") {
+            if let Some(record) = line.strip_prefix("MAGE_TRANSFER ") {
+                counters.record(record);
+            } else if let Some(record) = line.strip_prefix("ARCANA_PROGRESS|") {
                 let mut fields = record.split('|');
                 if let (Some(stage), Some(done), Some(total)) = (
                     fields.next(),
@@ -482,9 +492,12 @@ fn launch(
                 tail = line.chars().take(1024).collect();
             }
         }
-        tail
+        (tail, counters)
     });
     let exit = loop {
+        if let Some(monitor) = &mut monitor {
+            monitor.sample();
+        }
         for message in rx.try_iter() {
             status(message);
         }
@@ -501,9 +514,12 @@ fn launch(
             }
         }
     };
-    let tail = logs.join().map_err(|_| "Worker log reader failed")?;
+    let (tail, counters) = logs.join().map_err(|_| "Worker log reader failed")?;
     for message in rx {
         status(message);
+    }
+    if let Some(monitor) = monitor {
+        status(monitor.report(session, counters));
     }
     let bytes = output
         .join()
