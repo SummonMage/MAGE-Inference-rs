@@ -569,6 +569,30 @@ async fn durable_operations_replay_ranges_ownership_and_quota() {
     fs::write(&config, text).unwrap();
     let mut child = start_operations(&f, &config, &url).await;
     let http = reqwest::Client::new();
+    // Exercise the client upload path, including a lost submission response.
+    let api = mage_inference_client::Client::new(&url, A).unwrap();
+    let big = mage_inference_client::Job {
+        operation: "copy".into(),
+        params: serde_json::json!({}),
+        inputs: Files::from([("input".into(), vec![91; 8 * 1024 * 1024 + 7])]),
+    };
+    let key = Id::new_v4();
+    let first = api.submit_operation(&big, key).await.unwrap();
+    let replay = api.submit_operation(&big, key).await.unwrap();
+    assert_eq!(first.job_id, replay.job_id);
+    let complete = tokio::time::timeout(Duration::from_secs(20), async {
+        loop {
+            let state = api.operation_status(first.job_id).await.unwrap();
+            assert_eq!(state.request_id, key);
+            assert!(state.failure.is_none());
+            if let Some(asset) = state.result {
+                break asset;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }).await.unwrap();
+    let result = api.download_operation(first.job_id, &complete).await.unwrap();
+    assert!(result["output"] == big.inputs["input"]);
     let key = Id::new_v4();
     let payload = vec![42; 500];
     let frame = |id, op: &str| {

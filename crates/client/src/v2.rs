@@ -70,6 +70,8 @@ pub type Metadata = (Id, String, serde_json::Value);
 
 #[derive(Serialize, Deserialize)]
 pub struct Status {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trace: Option<serde_json::Value>,
     pub job_id: Id,
     pub request_id: Id,
     pub operation: String,
@@ -162,7 +164,12 @@ impl Client {
                 }
             }
             match current.state {
-                State::Succeeded => break current.result.ok_or("missing operation result")?,
+                State::Succeeded => {
+                    if let Some(trace) = current.trace {
+                        status(format!("MAGE_TRACE {trace}"));
+                    }
+                    break current.result.ok_or("missing operation result")?;
+                }
                 State::Failed => {
                     return Err(current
                         .failure
