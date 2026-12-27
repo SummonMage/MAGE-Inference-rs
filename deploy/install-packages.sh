@@ -217,7 +217,7 @@ for exe in "${requested[@]}"; do
         feature=rocm
     elif [[ $backend == auto || $backend == vulkan ]]; then
         case $exe in
-            triposg-mesh|direct3d-refine|direct3d-v3-texture) feature=vulkan ;;
+            triposg-mesh|partcrafter|direct3d-s2|direct3d-refine|direct3d-v3-texture) feature=vulkan ;;
         esac
     fi
     build=(cargo build --release --locked --offline --bin "$exe")

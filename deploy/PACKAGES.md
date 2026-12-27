@@ -33,7 +33,7 @@ Each `$MAGE_PACKAGES/<exe>/` contains `bin/<exe>`, `mage-package.json` (from
 `direct3d-refine`), `backend`, `provenance.json` and a `weights` symlink. Set `MAGE_BACKEND` before
 installation to record `cpu`, `rocm`, `vulkan` or `auto` (default). Auto enables
 Ideogram's ROCm feature when `/dev/kfd` is readable and writable, and Vulkan for
-TripoSG and Direct3D-V3. Backend support depends on the worker. Restart the host
+TripoSG, PartCrafter, Direct3D-S2 and Direct3D-V3. Backend support depends on the worker. Restart the host
 with the same `MAGE_PACKAGES` and read access to the linked directories.
 
 ## Verify and upgrade
