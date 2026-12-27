@@ -6,6 +6,8 @@ rust-version = "1.88"
 repository = "https://github.com/SummonMage/MAGE-Inference-rs"
 
 [features]
+candle = ["dep:candle-core-010", "dep:candle-nn"]
+rocm = ["candle"]
 vision = ["dep:candle-core", "dep:image"]
 vulkan = ["dep:ash", "dep:bytemuck", "dep:pollster", "dep:wgpu"]
 
@@ -14,6 +16,8 @@ half = "2.7"
 ash = { version = "0.38", default-features = false, optional = true }
 bytemuck = { version = "1.25", optional = true }
 candle-core = { version = "0.9.2", default-features = false, optional = true }
+candle-core-010 = { package = "candle-core", version = "0.10.2", default-features = false, optional = true }
+candle-nn = { version = "0.10.2", default-features = false, optional = true }
 image = { version = "0.25.10", default-features = false, features = ["png"], optional = true }
 pollster = { version = "0.4", optional = true }
 wgpu = { version = "30.0.2", default-features = false, features = ["std", "vulkan", "wgsl"], optional = true }

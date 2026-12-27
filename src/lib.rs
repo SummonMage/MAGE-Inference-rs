@@ -2,6 +2,8 @@
 
 #[cfg(feature = "vulkan")]
 pub mod attention;
+#[cfg(feature = "candle")]
+pub mod candle;
 pub mod gguf;
 #[cfg(feature = "vulkan")]
 pub mod gpu;
