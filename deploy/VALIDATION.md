@@ -38,7 +38,7 @@ instructions below are for the [Ideogram pilot](../IDEOGRAM_V1.md).
   its logical buffers. Tests cover rejection before allocation, release and repeat
   admission, and parity with CPU on the RX 7900 XT. This is not whole-session VRAM
   accounting: it does not cover model weights, other kernels, or driver allocations.
-- `cargo test -p mage-inference-server --test catalogue every_worker_operation -- --ignored` uses sibling
+- `cargo test -p mage-inference-server --test catalogue sibling_catalogue -- --ignored` uses sibling
   descriptors and fixture executables to check every operation through both the
   local host and authenticated daemon. This tests wiring, not model output.
   Two-machine GPU parity and viewport benchmarks remain unverified.

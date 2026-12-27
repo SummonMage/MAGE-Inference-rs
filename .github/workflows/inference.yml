@@ -23,7 +23,8 @@ jobs:
       - name: Runtime and authenticated dispatch
         run: |
           cargo test --offline --locked --workspace --features candle,candle09,onnx,vulkan
-          cargo test --offline --locked -p mage-inference-server --test catalogue every_worker_operation -- --ignored
+          cargo test --offline --locked -p mage-inference-server --test catalogue sibling_catalogue_local_and_authenticated_v2 -- --ignored --exact | tee "$RUNNER_TEMP/catalogue.log"
+          grep -q 'test result: ok. 1 passed; 0 failed' "$RUNNER_TEMP/catalogue.log"
       - name: Checkpoint acceptance
         if: inputs.release
         run: |
