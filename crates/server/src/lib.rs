@@ -2,6 +2,7 @@
 
 pub mod config;
 mod operations;
+mod uploads;
 use mage_inference_client::v2;
 mod store;
 mod worker;
@@ -78,7 +79,15 @@ pub async fn serve(
             post(operations::submit).layer(DefaultBodyLimit::max(v2::MAX_FRAME)),
         )
         .route("/v2/jobs/{id}", get(operations::status))
-        .route("/v2/jobs/{id}/cancel", post(cancel))
+        .route("/v2/jobs/{id}/cancel", post(operations::cancel))
+        .route(
+            "/v2/uploads/{id}",
+            get(uploads::status)
+                .put(uploads::append)
+                .delete(uploads::discard)
+                .layer(DefaultBodyLimit::max(8 * 1024 * 1024)),
+        )
+        .route("/v2/uploads/{id}/submit", post(uploads::submit))
         .route("/v2/jobs/{id}/result", get(result))
         .layer(middleware::from_fn_with_state(
             service.clone(),
@@ -288,6 +297,7 @@ fn admission(s: &Service, admitted: Admission) -> Result<(StatusCode, Json<Accep
             "queue_full",
             "queue is full; retry with the same request_id",
         )),
+        Admission::Quota => Err(uploads::quota()),
         Admission::Unavailable => Err(error(
             StatusCode::SERVICE_UNAVAILABLE,
             "not_ready",
@@ -334,6 +344,7 @@ async fn result(
     AppState(s): AppState<Arc<Service>>,
     Extension(owner): Extension<Owner>,
     Path(id): Path<String>,
+    headers: axum::http::HeaderMap,
 ) -> Result<Response, ApiError> {
     let (asset, file) = {
         let db = s.store();
@@ -361,16 +372,58 @@ async fn result(
         }
         (asset, file)
     };
-    let mut response = Response::new(Body::from_stream(tokio_util::io::ReaderStream::new(
-        tokio::fs::File::from_std(file),
-    )));
+    use tokio::io::{AsyncReadExt, AsyncSeekExt};
+    let mut file = tokio::fs::File::from_std(file);
+    let mut length = asset.byte_length;
+    let mut response = Response::new(Body::empty());
+    if owner.1 {
+        response
+            .headers_mut()
+            .insert(header::ACCEPT_RANGES, "bytes".parse().unwrap());
+        if let Some(range) = headers.get(header::RANGE) {
+            let invalid = || {
+                error(
+                    StatusCode::RANGE_NOT_SATISFIABLE,
+                    "invalid_range",
+                    "invalid byte range",
+                )
+            };
+            let (start, end) = range
+                .to_str()
+                .ok()
+                .and_then(|s| s.strip_prefix("bytes="))
+                .and_then(|s| s.split_once('-'))
+                .ok_or_else(invalid)?;
+            let start: u64 = start.parse().map_err(|_| invalid())?;
+            let end = if end.is_empty() {
+                length - 1
+            } else {
+                end.parse::<u64>().map_err(|_| invalid())?.min(length - 1)
+            };
+            if start > end {
+                return Err(invalid());
+            }
+            file.seek(std::io::SeekFrom::Start(start))
+                .await
+                .map_err(internal)?;
+            *response.status_mut() = StatusCode::PARTIAL_CONTENT;
+            response.headers_mut().insert(
+                header::CONTENT_RANGE,
+                format!("bytes {start}-{end}/{length}")
+                    .parse()
+                    .map_err(internal)?,
+            );
+            length = end - start + 1;
+        }
+    }
+    *response.body_mut() = Body::from_stream(tokio_util::io::ReaderStream::new(file.take(length)));
     response.headers_mut().insert(
         header::CONTENT_TYPE,
         asset.media_type.parse().map_err(internal)?,
     );
     response
         .headers_mut()
-        .insert(header::CONTENT_LENGTH, asset.byte_length.into());
+        .insert(header::CONTENT_LENGTH, length.into());
     response
         .headers_mut()
         .insert(SHA256_HEADER, asset.sha256.parse().map_err(internal)?);

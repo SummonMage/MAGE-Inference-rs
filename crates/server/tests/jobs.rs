@@ -172,6 +172,7 @@ cp "$weights/$width" "$out"
             bind: ([127, 0, 0, 1], 0).into(),
             state_dir: self.root.path().join("state"),
             queue_capacity: 1,
+            operation_quota: Default::default(),
             timeout_seconds: 2,
             result_ttl_seconds: 2,
             tokens: [("alice".into(), A.into()), ("bob".into(), B.into())].into(),

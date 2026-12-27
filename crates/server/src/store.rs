@@ -18,7 +18,7 @@ pub fn now() -> u64 {
 }
 
 pub struct Store {
-    db: Connection,
+    pub(super) db: Connection,
     root: PathBuf,
     // This file description is inherited by the worker. Never unlink it.
     pub lease: File,
@@ -28,6 +28,7 @@ pub enum Admission {
     Accepted(Id),
     Conflict,
     Full,
+    Quota,
     Unavailable,
 }
 
@@ -62,6 +63,16 @@ impl Store {
         db.execute_batch(
             "PRAGMA journal_mode = WAL;
              PRAGMA synchronous = FULL;
+             PRAGMA foreign_keys = ON;
+             CREATE TABLE IF NOT EXISTS uploads(
+                owner TEXT, request TEXT, digest TEXT NOT NULL, total INTEGER NOT NULL,
+                offset INTEGER NOT NULL, expires INTEGER NOT NULL, PRIMARY KEY(owner,request)
+             );
+             CREATE TABLE IF NOT EXISTS chunks(
+                owner TEXT, request TEXT, start INTEGER, body BLOB NOT NULL,
+                PRIMARY KEY(owner,request,start),
+                FOREIGN KEY(owner,request) REFERENCES uploads(owner,request) ON DELETE CASCADE
+             );
              CREATE TABLE IF NOT EXISTS jobs (
                  sequence INTEGER PRIMARY KEY,
                  id TEXT NOT NULL UNIQUE,
@@ -142,6 +153,8 @@ impl Store {
     }
 
     pub fn reap_expired(&self) -> Result<()> {
+        self.db
+            .execute("DELETE FROM uploads WHERE expires<=?1", [now() as i64])?;
         let expired = self.list("SELECT job FROM jobs WHERE expires <= ?1", [now() as i64])?;
         for job in expired {
             self.clear(job.job_id)?;
@@ -168,6 +181,7 @@ impl Store {
             Value::Text(serde_json::to_string(request)?),
             capacity,
             ready,
+            None,
         )
     }
 
@@ -177,7 +191,7 @@ impl Store {
         id: Id,
         operation: &str,
         frame: Vec<u8>,
-        capacity: u32,
+        config: &crate::Config,
         ready: bool,
     ) -> Result<Admission> {
         // The existing status record requires image dimensions; these are
@@ -193,8 +207,9 @@ impl Store {
                 seed: 0,
             },
             Value::Blob(frame),
-            capacity,
+            config.queue_capacity,
             ready,
+            Some(config),
         )
     }
 
@@ -208,6 +223,7 @@ impl Store {
         serialized: Value,
         capacity: u32,
         ready: bool,
+        config: Option<&crate::Config>,
     ) -> Result<Admission> {
         let digest = format!(
             "{:x}",
@@ -217,23 +233,16 @@ impl Store {
                 _ => unreachable!(),
             })
         );
-        let previous: Option<(String, String)> = self
-            .db
-            .query_row(
-                "SELECT id, digest FROM jobs WHERE owner = ?1 AND request_id = ?2",
-                params![owner, request_id.to_string()],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
-            .optional()?;
-        if let Some((id, old)) = previous {
-            return Ok(if old == digest {
-                Admission::Accepted(id.parse()?)
-            } else {
-                Admission::Conflict
-            });
+        if let Some(previous) = self.previous(owner, request_id, &digest)? {
+            return Ok(previous);
         }
         if !ready {
             return Ok(Admission::Unavailable);
+        }
+        if let (Some(config), Value::Blob(bytes)) = (config, &serialized) {
+            if !self.has_room(config, owner, request_id, bytes.len() as u64, true)? {
+                return Ok(Admission::Quota);
+            }
         }
         let queued: u32 = self.db.query_row(
             "SELECT count(*) FROM jobs WHERE state = 'queued'",
@@ -272,6 +281,69 @@ impl Store {
             ],
         )?;
         Ok(Admission::Accepted(job_id))
+    }
+
+    pub fn previous(&self, owner: &str, request: Id, digest: &str) -> Result<Option<Admission>> {
+        let previous: Option<(String, String)> = self
+            .db
+            .query_row(
+                "SELECT id, digest FROM jobs WHERE owner = ?1 AND request_id = ?2",
+                params![owner, request.to_string()],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        previous
+            .map(|(id, old)| {
+                Ok(if old == digest {
+                    Admission::Accepted(id.parse()?)
+                } else {
+                    Admission::Conflict
+                })
+            })
+            .transpose()
+    }
+
+    pub fn has_room(
+        &self,
+        config: &crate::Config,
+        owner: &str,
+        request: Id,
+        bytes: u64,
+        submitting: bool,
+    ) -> Result<bool> {
+        let quota = &config.operation_quota;
+        let limit = quota.active_per_owner.unwrap_or(config.queue_capacity + 1);
+        let (active, used): (u32, i64) = self.db.query_row(
+            "SELECT count(submission), coalesce(sum(CASE WHEN submission IS NOT NULL
+                THEN max(length(submission),?2) ELSE json_extract(job,'$.result.byte_length') END),0)
+             FROM jobs WHERE owner=?1 AND (typeof(submission)='blob' OR
+                (expires>?3 AND json_extract(job,'$.model') LIKE 'v2:%'))",
+            params![owner, crate::v2::MAX_FRAME as i64, now() as i64], |r| Ok((r.get(0)?,r.get(1)?)))?;
+        let (uploads, reserved): (u32, i64) = self.db.query_row(
+            "SELECT count(*),coalesce(sum(total),0) FROM uploads
+             WHERE owner=?1 AND request!=?2 AND expires>?3",
+            params![owner, request.to_string(), now() as i64],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        // A terminal result replaces its input; reserve the largest possible frame.
+        let required = if submitting {
+            crate::v2::MAX_FRAME as u64
+        } else {
+            bytes
+        };
+        Ok((if submitting { active } else { uploads }) < limit
+            && (used + reserved) as u64 + required <= quota.bytes_per_owner.unwrap_or(1 << 30))
+    }
+
+    pub fn request_id(&self, job: Id) -> Result<Id> {
+        Ok(self
+            .db
+            .query_row(
+                "SELECT request_id FROM jobs WHERE id=?1",
+                [job.to_string()],
+                |r| r.get::<_, String>(0),
+            )?
+            .parse()?)
     }
 
     pub fn load(&self, id: Id, owner: Option<&str>) -> Result<Option<Job>> {

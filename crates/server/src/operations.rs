@@ -48,39 +48,81 @@ pub(super) async fn submit(
     let body =
         payload.map_err(|e| error(e.status(), "invalid_submission", "invalid operation upload"))?;
     let wake = s.clone();
-    let admitted = tokio::task::spawn_blocking(move || {
-        let ((id, operation, _), _) = v2::decode::<v2::Metadata>(&body).map_err(|_| {
-            error(
-                StatusCode::BAD_REQUEST,
-                "invalid_submission",
-                "invalid operation frame",
-            )
-        })?;
-        if !s
-            .host
-            .as_ref()
-            .is_some_and(|h| h.operations().contains(&operation))
-        {
-            return Err(error(
-                StatusCode::NOT_FOUND,
-                "not_installed",
-                "operation unavailable",
-            ));
-        }
-        s.store()
-            .submit_operation(
-                &owner.0,
-                id,
-                &operation,
-                body.to_vec(),
-                s.config.queue_capacity,
-                true,
-            )
-            .map_err(internal)
-    })
-    .await
-    .map_err(internal)??;
+    let admitted =
+        tokio::task::spawn_blocking(move || admit(&s, &owner, &headers, body.to_vec(), None))
+            .await
+            .map_err(internal)??;
     admission(&wake, admitted)
+}
+
+pub(super) fn admit(
+    s: &Service,
+    owner: &Owner,
+    headers: &axum::http::HeaderMap,
+    body: Vec<u8>,
+    expected: Option<Id>,
+) -> Result<Admission, ApiError> {
+    let ((id, operation, _), _) = v2::decode::<v2::Metadata>(&body).map_err(|_| {
+        error(
+            StatusCode::BAD_REQUEST,
+            "invalid_submission",
+            "invalid operation frame",
+        )
+    })?;
+    if expected.is_some_and(|key| id != key)
+        || headers
+            .get("Idempotency-Key")
+            .is_some_and(|key| key != id.to_string().as_str())
+    {
+        return Err(error(
+            StatusCode::BAD_REQUEST,
+            "invalid_key",
+            "request id mismatch",
+        ));
+    }
+    if headers.contains_key(SHA256_HEADER)
+        && uploads::digest(headers)? != format!("{:x}", Sha256::digest(&body))
+    {
+        return Err(error(
+            StatusCode::BAD_REQUEST,
+            "invalid_digest",
+            "frame checksum mismatch",
+        ));
+    }
+    let ready = s
+        .host
+        .as_ref()
+        .is_some_and(|h| h.operations().contains(&operation));
+    let store = s.store();
+    let tx = store.db.unchecked_transaction().map_err(internal)?;
+    if expected.is_some() {
+        // Decoding runs outside the lock. Do not submit a discarded/replaced
+        // upload, or lose an acknowledgement racing another finalizer.
+        let sha = uploads::digest(headers)?;
+        if let Some(previous) = store.previous(&owner.0, id, sha).map_err(internal)? {
+            return Ok(previous);
+        }
+        uploads::complete(&store, &owner.0, id, sha)?;
+    }
+    let admitted = store
+        .submit_operation(&owner.0, id, &operation, body, &s.config, ready)
+        .map_err(internal)?;
+    if matches!(admitted, Admission::Accepted(_)) {
+        tx.execute(
+            "DELETE FROM uploads WHERE owner=?1 AND request=?2",
+            rusqlite::params![owner.0, id.to_string()],
+        )
+        .map_err(internal)?;
+        tx.commit().map_err(internal)?;
+    }
+    if matches!(admitted, Admission::Unavailable) {
+        return Err(error(
+            StatusCode::NOT_FOUND,
+            "not_installed",
+            "operation unavailable",
+        ));
+    }
+    Ok(admitted)
 }
 
 pub(super) async fn status(
@@ -88,8 +130,24 @@ pub(super) async fn status(
     Extension(owner): Extension<Owner>,
     Path(id): Path<String>,
 ) -> Result<Json<v2::Status>, ApiError> {
-    let job = owned(&s.store(), &id, &owner)?;
+    let db = s.store();
+    view(&db, owned(&db, &id, &owner)?)
+}
+
+pub(super) async fn cancel(
+    AppState(s): AppState<Arc<Service>>,
+    Extension(owner): Extension<Owner>,
+    Path(id): Path<String>,
+) -> Result<Json<v2::Status>, ApiError> {
+    let Json(job) = super::cancel(AppState(s.clone()), Extension(owner), Path(id)).await?;
+    view(&s.store(), job)
+}
+
+fn view(db: &Store, job: Job) -> Result<Json<v2::Status>, ApiError> {
     Ok(Json(v2::Status {
+        job_id: job.job_id,
+        request_id: db.request_id(job.job_id).map_err(internal)?,
+        operation: job.model.trim_start_matches("v2:").to_owned(),
         state: job.state,
         progress: job.progress.map(|p| p.stage),
         result: job.result,
@@ -171,14 +229,21 @@ pub(super) async fn run(
         })
     });
     let mut timer = tokio::time::interval(Duration::from_millis(100));
+    let mut interrupted = None;
     loop {
         tokio::select! {
             outcome = &mut work => {
                 job.timings.worker_ms = Some(started.elapsed().as_millis() as u64);
+                if let Some(reason)=interrupted { return Err(reason); }
                 return outcome.map_err(|_|failed())?.map_err(|_| failed());
             }
             _ = timer.tick() => {
-                if started.elapsed() >= Duration::from_secs(s.config.timeout_seconds) || stop.is_cancelled() || s.store().load(id,None).ok().flatten().is_none_or(|j| j.cancel_requested) {
+                if stop.is_cancelled() {
+                    interrupted.get_or_insert_with(||failure("interrupted","server shutting down"));
+                } else if started.elapsed() >= Duration::from_secs(s.config.timeout_seconds) {
+                    interrupted.get_or_insert_with(||failure("timeout","operation exceeded timeout"));
+                }
+                if interrupted.is_some() || s.store().load(id,None).ok().flatten().is_none_or(|j| j.cancel_requested) {
                     cancelled.store(true,Ordering::Relaxed);
                 }
             }

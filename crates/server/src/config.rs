@@ -17,11 +17,20 @@ pub struct Config {
     pub bind: SocketAddr,
     pub state_dir: PathBuf,
     pub queue_capacity: u32,
+    #[serde(default)]
+    pub operation_quota: OperationQuota,
     pub timeout_seconds: u64,
     pub result_ttl_seconds: u64,
     /// Stable owner IDs mapped to operator-generated bearer tokens.
     pub tokens: BTreeMap<String, String>,
     pub ideogram: Option<Ideogram>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OperationQuota {
+    pub active_per_owner: Option<u32>,
+    pub bytes_per_owner: Option<u64>,
 }
 
 fn loopback() -> SocketAddr {
@@ -69,6 +78,11 @@ impl Config {
         ensure!(
             (1..=1024).contains(&self.queue_capacity),
             "queue_capacity must be 1..=1024"
+        );
+        ensure!(
+            self.operation_quota.active_per_owner != Some(0)
+                && self.operation_quota.bytes_per_owner != Some(0),
+            "operation quotas must be positive"
         );
         ensure!(
             (1..=86400).contains(&self.timeout_seconds),
