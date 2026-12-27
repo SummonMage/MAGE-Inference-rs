@@ -146,12 +146,14 @@ impl<'a> Projections<'a> {
                 usage: wgpu::BufferUsages::STORAGE,
             });
             self.resident += buffer.size();
+            crate::runtime::trace::transfer(buffer.size(), 0, false);
             self.weights.insert(name.to_owned(), buffer);
         }
         let scratch = self.scratch.as_ref().unwrap();
         let weight = &self.weights[name];
         let input_bytes = std::mem::size_of_val(input) as u64;
         let output_bytes = (rows * cols * 4) as u64;
+        crate::runtime::trace::transfer(input_bytes, output_bytes, false);
         gpu.queue()
             .write_buffer(&scratch.input, 0, bytemuck::cast_slice(input));
         gpu.queue().write_buffer(

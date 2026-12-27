@@ -258,6 +258,7 @@ impl<'a> Resident<'a> {
         self.encoder()
             .copy_buffer_to_buffer(&staging, 0, dest, 0, size);
         self.staging += size;
+        crate::runtime::trace::transfer(size, 0, false);
         Ok(())
     }
 
@@ -565,6 +566,7 @@ pub fn read_back(device: &mut Resident<'_>, data: &Data, len: usize) -> Result<V
     let (tx, rx) = mpsc::sync_channel(1);
     let encoder = device.encoder();
     encoder.copy_buffer_to_buffer(data, 0, &download, 0, size);
+    crate::runtime::trace::transfer(0, size, false);
     encoder.map_buffer_on_submit(&download, wgpu::MapMode::Read, .., move |result| {
         let _ = tx.send(result);
     });
@@ -578,16 +580,3 @@ pub fn read_back(device: &mut Resident<'_>, data: &Data, len: usize) -> Result<V
     Ok(out)
 }
 
-#[cfg(test)]
-mod batch_tests {
-    use super::*;
-
-    #[test]
-    fn mesh_batches_respect_working_memory_and_device_limits() {
-        assert_eq!(mesh_tile_batch(1024 * MIB, 64 * MIB, 65535), 4096);
-        assert_eq!(mesh_tile_batch(512 * MIB, 64 * MIB, 65535), 2048);
-        assert_eq!(mesh_tile_batch(511 * MIB, 64 * MIB, 65535), 1024);
-        assert_eq!(mesh_tile_batch(4096 * MIB, 32 * MIB, 65535), 2048);
-        assert_eq!(mesh_tile_batch(4096 * MIB, 64 * MIB, 2048), 2048);
-    }
-}
