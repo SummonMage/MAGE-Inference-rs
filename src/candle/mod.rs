@@ -12,6 +12,28 @@ pub mod gemm;
 #[path = "rocm.rs"]
 pub mod gemm;
 
+mod ops;
+pub use ops::{Projections, attention, embedding, linear, vae_conv};
+
+/// Call before loading any weights to reuse large host staging buffers on glibc.
+pub fn init_worker() -> Result<()> {
+    device()?;
+    #[cfg(all(feature = "rocm", target_os = "linux", target_env = "gnu"))]
+    if gemm::projection_budget()? > 0 {
+        for (name, key, value) in [
+            ("MALLOC_MMAP_THRESHOLD_", libc::M_MMAP_THRESHOLD, 128 << 20),
+            ("MALLOC_TRIM_THRESHOLD_", libc::M_TRIM_THRESHOLD, 256 << 20),
+            ("MALLOC_ARENA_MAX", libc::M_ARENA_MAX, 4),
+        ] {
+            if std::env::var_os(name).is_none() {
+                // SAFETY: glibc integer tunables set before worker threads start.
+                unsafe { libc::mallopt(key, value) };
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Candle tensors stay on the host; the shared ROCm bridge stages operations.
 pub fn device() -> Result<candle_core_010::Device> {
     let session = crate::runtime::Session::current().map_err(candle_core_010::Error::Msg)?;

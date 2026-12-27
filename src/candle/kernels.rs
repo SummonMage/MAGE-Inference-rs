@@ -100,6 +100,9 @@ impl DenseCache {
         next: Option<candle_nn::VarBuilder<'static>>,
         projections: &[&str],
     ) {
+        if matches!(super::projection_budget(), Ok(0) | Err(_)) {
+            return;
+        }
         self.ready = self
             .pending
             .take()
@@ -545,11 +548,7 @@ thread_local! {
 pub fn vae_conv(vb: &candle_nn::VarBuilder<'_>, x: &Tensor, k: usize) -> Result<Option<Tensor>> {
     let (batch, channels, h, w) = x.dims4()?;
     let budget = super::projection_budget()?;
-    if k != 3
-        || batch != 1
-        || budget == 0
-        || x.dtype() != candle_core::DType::F32
-    {
+    if k != 3 || batch != 1 || budget == 0 || x.dtype() != candle_core::DType::F32 {
         return Ok(None);
     }
     let bias = vb.get_unchecked("bias")?;

@@ -124,7 +124,7 @@ impl Drop for Context {
     }
 }
 
-fn projection_budget() -> Result<usize> {
+pub(super) fn projection_budget() -> Result<usize> {
     let session = crate::runtime::Session::current().map_err(Error::Msg)?;
     if !matches!(session.backend(), "auto" | "rocm")
         || std::env::var_os("ARCANA_Q4_PACKED_ONLY").is_some()
