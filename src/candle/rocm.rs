@@ -12,7 +12,21 @@ type Handle = *mut c_void;
 unsafe extern "C" {
     fn hipMalloc(ptr: *mut *mut f32, size: usize) -> i32;
     fn hipFree(ptr: *mut f32) -> i32;
-    fn hipMemcpy(dst: *mut f32, src: *const f32, size: usize, kind: i32) -> i32;
+    #[link_name = "hipMemcpy"]
+    fn hip_memcpy(dst: *mut f32, src: *const f32, size: usize, kind: i32) -> i32;
+}
+
+unsafe fn copy(dst: *mut f32, src: *const f32, size: usize, kind: i32) -> i32 {
+    // SAFETY: callers supply the same buffers and direction required by hipMemcpy.
+    let status = unsafe { hip_memcpy(dst, src, size, kind) };
+    if status == 0 {
+        match kind {
+            1 => crate::runtime::trace::transfer(size as u64, 0, false),
+            2 => crate::runtime::trace::transfer(0, size as u64, false),
+            _ => (),
+        }
+    }
+    status
 }
 
 #[link(name = "rocblas")]
@@ -88,7 +102,7 @@ impl Buffer {
         self.reserve(data.len())?;
         // SAFETY: the synchronous upload fits the reservation and borrows the source.
         check(
-            unsafe { hipMemcpy(self.data, data.as_ptr(), size_of_val(data), 1) },
+            unsafe { copy(self.data, data.as_ptr(), size_of_val(data), 1) },
             "upload",
         )
     }
@@ -176,7 +190,7 @@ impl Context {
         let mut result = vec![0f32; len];
         // SAFETY: both allocations cover len elements, and the copy synchronizes.
         check(
-            unsafe { hipMemcpy(result.as_mut_ptr(), self.output.data, len * 4, 2) },
+            unsafe { copy(result.as_mut_ptr(), self.output.data, len * 4, 2) },
             "download",
         )?;
         Tensor::from_vec(result, (n, m), &Device::Cpu)

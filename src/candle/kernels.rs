@@ -1,9 +1,7 @@
 //! F32 attention for (tokens, heads, width) tensors. The two
 //! rocBLAS products and row softmax share the projection handle's default
 //! stream. Only Q/K/V and the result cross PCIe, not the quadratic scores.
-use super::{
-    Buffer, Context, Device, Error, Result, STATE, Tensor, check, hipMemcpy, rocblas_sgemm,
-};
+use super::{Buffer, Context, Device, Error, Result, STATE, Tensor, check, copy, rocblas_sgemm};
 use candle_core_010 as candle_core;
 use std::cell::RefCell;
 use std::ffi::{c_char, c_void};
@@ -80,7 +78,7 @@ impl Matrix {
             buffer.reserve(bytes.div_ceil(4))?;
             // SAFETY: destination covers the contiguous BF16 slice. H2D is synchronous.
             check(
-                unsafe { hipMemcpy(buffer.data, data.as_ptr().cast(), size_of_val(data), 1) },
+                unsafe { copy(buffer.data, data.as_ptr().cast(), size_of_val(data), 1) },
                 "BF16 upload",
             )?;
             ctx.overflow.reserve(m * k)?;
@@ -168,6 +166,7 @@ impl DenseCache {
                 w
             } else {
                 let Some(w) = Matrix::load(vb, ctx, budget, self, n, packed)? else {
+                    crate::runtime::trace::transfer(0, 0, true);
                     let w = vb.get_unchecked("weight")?;
                     let m = w.dim(0)?;
                     return candle_core::Module::forward(
@@ -444,23 +443,14 @@ impl Kernel {
             for h in 0..heads {
                 if h % (heads / kv) == 0 {
                     let off = (h / (heads / kv)) * plane;
-                    check(
-                        hipMemcpy(keys, k[off..].as_ptr(), plane * 4, 1),
-                        "attention K",
-                    )?;
-                    check(
-                        hipMemcpy(values, v[off..].as_ptr(), plane * 4, 1),
-                        "attention V",
-                    )?;
+                    check(copy(keys, k[off..].as_ptr(), plane * 4, 1), "attention K")?;
+                    check(copy(values, v[off..].as_ptr(), plane * 4, 1), "attention V")?;
                 }
                 for start in (0..n).step_by(rows) {
                     let count = rows.min(n - start);
                     let off = h * plane + start * d;
                     let bytes = count * d * 4;
-                    check(
-                        hipMemcpy(queries, q[off..].as_ptr(), bytes, 1),
-                        "attention Q",
-                    )?;
+                    check(copy(queries, q[off..].as_ptr(), bytes, 1), "attention Q")?;
                     check(
                         rocblas_sgemm(
                             ctx.handle,
@@ -523,7 +513,7 @@ impl Kernel {
                         "attention values",
                     )?;
                     check(
-                        hipMemcpy(out[off..].as_mut_ptr(), output, bytes, 2),
+                        copy(out[off..].as_mut_ptr(), output, bytes, 2),
                         "attention D2H",
                     )?;
                 }
@@ -548,8 +538,11 @@ thread_local! {
 pub fn vae_conv(vb: &candle_nn::VarBuilder<'_>, x: &Tensor, k: usize) -> Result<Option<Tensor>> {
     let (batch, channels, h, w) = x.dims4()?;
     let budget = super::projection_budget()?;
-    if k != 3 || batch != 1 || budget == 0 || x.dtype() != candle_core::DType::F32 {
+    if budget == 0 {
         return Ok(None);
+    }
+    if k != 3 || batch != 1 || x.dtype() != candle_core::DType::F32 {
+        return fallback();
     }
     let bias = vb.get_unchecked("bias")?;
     let out = bias.dims1()?;
@@ -563,14 +556,14 @@ pub fn vae_conv(vb: &candle_nn::VarBuilder<'_>, x: &Tensor, k: usize) -> Result<
         || pixels > i32::MAX as usize / channels.max(out)
         || (x.elem_count() + out * pixels + inner * (out + tile)) * 4 > budget
     {
-        return Ok(None);
+        return fallback();
     }
     STATE.with(|state| {
         KERNEL.with(|kernel| {
             let mut state = state.borrow_mut();
             let kernel = kernel.borrow();
             let (Some(ctx), Some(kernel)) = (state.as_mut(), kernel.as_ref()) else {
-                return Ok(None);
+                return fallback();
             };
             let mut weights = Buffer::default();
             weights.upload(&vb.get((out, channels, 3, 3), "weight")?)?;
@@ -633,13 +626,18 @@ pub fn vae_conv(vb: &candle_nn::VarBuilder<'_>, x: &Tensor, k: usize) -> Result<
             let mut data = vec![0f32; out * pixels];
             // SAFETY: synchronous copy of the entire initialized output.
             check(
-                unsafe { hipMemcpy(data.as_mut_ptr(), ctx.output.data, data.len() * 4, 2) },
+                unsafe { copy(data.as_mut_ptr(), ctx.output.data, data.len() * 4, 2) },
                 "VAE result",
             )?;
             let y = Tensor::from_vec(data, (1, out, h, w), &Device::Cpu)?;
             Ok(Some(y.broadcast_add(&bias.reshape((1, out, 1, 1))?)?))
         })
     })
+}
+
+fn fallback() -> Result<Option<Tensor>> {
+    crate::runtime::trace::transfer(0, 0, true);
+    Ok(None)
 }
 
 pub fn attention(q: &Tensor, k: &Tensor, v: &Tensor, causal: bool) -> Result<Option<Tensor>> {
@@ -662,23 +660,23 @@ pub fn attention(q: &Tensor, k: &Tensor, v: &Tensor, causal: bool) -> Result<Opt
         || n.saturating_mul(d) >= LIMIT / 2
         || n.saturating_mul(heads).saturating_mul(d) > i32::MAX as usize
     {
-        return Ok(None);
+        return fallback();
     }
     let rows = n.min(2048).min((LIMIT - 2 * n * d) / (n + 2 * d));
     if rows == 0 {
-        return Ok(None);
+        return fallback();
     }
     STATE.with(|state| {
         let state = state.borrow();
         let Some(ctx) = state.as_ref() else {
-            return Ok(None);
+            return fallback();
         };
         KERNEL.with(|kernel| {
-            kernel
-                .borrow()
-                .as_ref()
-                .map(|kfn| kfn.run(ctx, q, k, v, causal, rows))
-                .transpose()
+            let kernel = kernel.borrow();
+            let Some(kfn) = kernel.as_ref() else {
+                return fallback();
+            };
+            kfn.run(ctx, q, k, v, causal, rows).map(Some)
         })
     })
 }
