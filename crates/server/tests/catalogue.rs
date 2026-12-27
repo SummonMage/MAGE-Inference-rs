@@ -187,9 +187,17 @@ async fn checkpoint_matrix() {
     let root = PathBuf::from(env::var_os("MAGE_CASE").unwrap());
     let request: Value =
         serde_json::from_slice(&fs::read(root.join("request.json")).unwrap()).unwrap();
-    let packages = PathBuf::from(env::var_os("MAGE_PACKAGES").unwrap());
+    let modes: &[&str] = match request["mode"].as_str().unwrap_or("both") {
+        "local" => &["local"],
+        "remote" => &["remote"],
+        "both" => &["local", "remote"],
+        _ => panic!("invalid matrix mode"),
+    };
+    let packages = env::var_os("MAGE_PACKAGES").map(PathBuf::from);
     let gib = env::var("MAGE_VRAM_GIB").unwrap().parse().unwrap();
-    let host = Host::load(&packages, gib).unwrap();
+    let host = modes
+        .contains(&"local")
+        .then(|| Host::load(packages.as_ref().unwrap(), gib).unwrap());
     let mut job = Job {
         operation: request["operation"].as_str().unwrap().into(),
         params: request["params"].clone(),
@@ -201,35 +209,58 @@ async fn checkpoint_matrix() {
         job.inputs.insert(name, fs::read(item.path()).unwrap());
     }
     let tmp = tempfile::tempdir().unwrap();
-    let (client, mut daemon) = match env::var("MAGE_MATRIX_URL") {
-        Ok(url) => (
-            Client::new(&url, env::var("MAGE_MATRIX_TOKEN").unwrap()).unwrap(),
-            None,
-        ),
-        Err(_) => {
-            let (client, daemon) = loopback(tmp.path(), &packages, gib).await;
-            (client, Some(daemon))
-        }
+    let mut daemon = None;
+    let mut capabilities = json!({});
+    if let Some(host) = &host {
+        capabilities["local"] = json!(host.operations());
+    }
+    let client = if modes.contains(&"remote") {
+        let client = if let Ok(url) = env::var("MAGE_MATRIX_URL") {
+            Client::new(&url, env::var("MAGE_MATRIX_TOKEN").unwrap()).unwrap()
+        } else {
+            assert!(host.is_some(), "remote-only requires MAGE_MATRIX_URL");
+            let (client, child) = loopback(tmp.path(), packages.as_ref().unwrap(), gib).await;
+            daemon = Some(child);
+            client
+        };
+        capabilities["remote"] = json!(client.operations().await.unwrap());
+        Some(client)
+    } else {
+        None
     };
-    let remote = client.operations().await.unwrap();
-    let local = host.operations();
-    fs::write(
-        root.join("capabilities.json"),
-        json!({"local": local, "remote": remote}).to_string(),
-    )
-    .unwrap();
-    assert!(remote.contains(&job.operation) && local.contains(&job.operation));
+    fs::write(root.join("capabilities.json"), capabilities.to_string()).unwrap();
+    for &mode in modes {
+        assert!(
+            capabilities[mode]
+                .as_array()
+                .unwrap()
+                .contains(&json!(job.operation)),
+            "{} not advertised on {mode}",
+            job.operation
+        );
+    }
     let cancel = AtomicBool::new(false);
     for n in 0..request["runs"].as_u64().unwrap() {
-        for mode in ["local", "remote"] {
+        for &mode in modes {
             let dir = root.join(format!("{mode}-{n}"));
             fs::create_dir(&dir).unwrap();
             let start = Instant::now();
-            let status = |msg: String| println!("{mode}-{n} {:?}: {msg}", start.elapsed());
+            let status = |msg: String| {
+                if let Some(trace) = msg.strip_prefix("MAGE_TRACE ") {
+                    fs::write(root.join(format!("{mode}-{n}.trace.json")), trace).unwrap();
+                } else {
+                    println!("{mode}-{n} {:?}: {msg}", start.elapsed());
+                }
+            };
             let result = if mode == "local" {
-                host.run(job.clone(), &cancel, &status).unwrap()
+                host.as_ref()
+                    .unwrap()
+                    .run(job.clone(), &cancel, &status)
+                    .unwrap()
             } else {
                 client
+                    .as_ref()
+                    .unwrap()
                     .run_operation(job.clone(), &cancel, &status)
                     .await
                     .unwrap()
