@@ -39,6 +39,17 @@ impl Session {
         env::var("ARCANA_VRAM_GIB").ok()?.parse().ok()
     }
 
+    /// Explicitly scoped workers share admission between device implementations.
+    /// Standalone kernel tests without an engine lease use the device's own limits.
+    #[cfg(feature = "vulkan")]
+    pub(crate) fn scratch(bytes: u64) -> std::io::Result<Option<crate::memory::Reservation<'static>>> {
+        if env::var_os("ARCANA_VRAM_GIB").is_none() {
+            return Ok(None);
+        }
+        let session = Self::current().map_err(std::io::Error::other)?;
+        session.budget().reserve(bytes).map(Some).map_err(std::io::Error::other)
+    }
+
     pub fn enter() -> Result<Self, String> {
         Self::current().cloned()
     }
@@ -593,5 +604,32 @@ mod tests {
         assert_eq!(session.backend(), "cpu");
         assert!(session.budget().reserve(1).is_err());
         assert_eq!(Session::new(16, "cpu".into()).unwrap().gib(), 0);
+    }
+
+    #[test]
+    fn package_integrity_is_checked_at_load_and_before_execution() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("test");
+        fs::create_dir_all(dir.join("bin")).unwrap();
+        let exe = dir.join("bin/test");
+        let manifest = br#"{"version":1,"executable":"test","operations":{"test.run":{"args":[],"weights":false}}}"#;
+        let digest = |bytes: &[u8]| format!("{:x}", Sha256::digest(bytes));
+        fs::write(&exe, b"original").unwrap();
+        fs::write(dir.join("mage-package.json"), manifest).unwrap();
+        fs::write(dir.join("backend"), b"auto\n").unwrap();
+        let provenance = serde_json::json!({
+            "version": 1, "executable": "test",
+            "backend_sha256": digest(b"auto\n"),
+            "binary_sha256": digest(b"original"),
+            "manifest_sha256": digest(manifest)
+        });
+        fs::write(dir.join("provenance.json"), provenance.to_string()).unwrap();
+        let host = Host::load(tmp.path(), 0).unwrap();
+        fs::write(&exe, b"altered").unwrap();
+        let job = Job { operation: "test.run".into(), params: serde_json::json!({}), inputs: Files::new() };
+        let err = host.run(job, &AtomicBool::new(false), &|_| {}).unwrap_err();
+        assert!(err.contains("digest mismatch"), "{err}");
+        fs::write(dir.join("backend"), b"cpu\n").unwrap();
+        assert!(Host::load(tmp.path(), 0).is_err());
     }
 }

@@ -139,6 +139,8 @@ impl Attention {
             }
         }
 
+        let uploaded = bytes(q.len()) + bytes(k.len()) + bytes(v.len()) + size_of::<[u32; 4]>() as u64;
+        let _lease = crate::runtime::Session::scratch(uploaded + 2 * bytes(q.len()))?;
         let oom = device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
         let validation = device.push_error_scope(wgpu::ErrorFilter::Validation);
         let storage = wgpu::BufferUsages::STORAGE;
@@ -223,6 +225,7 @@ impl Attention {
             .try_reserve_exact(values.len())
             .map_err(io::Error::other)?;
         output.extend_from_slice(values);
+        crate::runtime::trace::transfer(uploaded, output_bytes, false);
         Ok(output)
     }
 }

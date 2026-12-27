@@ -266,6 +266,7 @@ impl Vulkan {
             + upload(size_of_val(x) as u64)
             + upload(size_of::<[u32; 3]>() as u64)
             + output_bytes * 2;
+        let _lease = crate::runtime::Session::scratch(reserved_bytes)?;
         let _reservation = self
             .projection_budget
             .reserve(reserved_bytes)
@@ -340,6 +341,7 @@ impl Vulkan {
             .map_err(io::Error::other)?
             .map_err(io::Error::other)?;
         let mapped = slice.get_mapped_range().map_err(io::Error::other)?;
+        crate::runtime::trace::transfer(reserved_bytes - output_bytes * 2, output_bytes, false);
         Ok(bytemuck::cast_slice(&mapped).to_vec())
     }
 }
