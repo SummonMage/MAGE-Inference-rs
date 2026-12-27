@@ -12,6 +12,18 @@ pub mod gemm;
 #[path = "rocm.rs"]
 pub mod gemm;
 
+/// Candle tensors stay on the host; the shared ROCm bridge stages operations.
+pub fn device() -> Result<candle_core_010::Device> {
+    let session = crate::runtime::Session::current().map_err(candle_core_010::Error::Msg)?;
+    match session.backend() {
+        "cpu" | "auto" => Ok(candle_core_010::Device::Cpu),
+        "rocm" if cfg!(feature = "rocm") => Ok(candle_core_010::Device::Cpu),
+        backend => Err(candle_core_010::Error::Msg(format!(
+            "Candle 0.10 worker does not support backend {backend}"
+        ))),
+    }
+}
+
 /// Whether the caller opted into mixed projection execution.
 pub fn enabled() -> bool {
     std::env::var_os("ARCANA_GENERATOR_Q4").as_deref() == Some("1".as_ref())

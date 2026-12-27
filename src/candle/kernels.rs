@@ -137,11 +137,8 @@ impl DenseCache {
         x: &Tensor,
         bias: bool,
     ) -> Result<Option<Tensor>> {
-        let budget = super::projection_budget();
-        if budget == 0
-            || std::env::var_os("ARCANA_Q4_ROCM").as_deref() != Some("1".as_ref())
-            || std::env::var_os("ARCANA_Q4_PACKED_ONLY").is_some()
-        {
+        let budget = super::projection_budget()?;
+        if budget == 0 {
             return Ok(None);
         }
         let key = vb.prefix();
@@ -547,13 +544,11 @@ thread_local! {
 // Spatially tiled im2col keeps scratch bounded at the decoder's full resolution.
 pub fn vae_conv(vb: &candle_nn::VarBuilder<'_>, x: &Tensor, k: usize) -> Result<Option<Tensor>> {
     let (batch, channels, h, w) = x.dims4()?;
-    let budget = super::projection_budget();
+    let budget = super::projection_budget()?;
     if k != 3
         || batch != 1
         || budget == 0
         || x.dtype() != candle_core::DType::F32
-        || std::env::var_os("ARCANA_Q4_ROCM").as_deref() != Some("1".as_ref())
-        || std::env::var_os("ARCANA_Q4_PACKED_ONLY").is_some()
     {
         return Ok(None);
     }
@@ -649,10 +644,7 @@ pub fn vae_conv(vb: &candle_nn::VarBuilder<'_>, x: &Tensor, k: usize) -> Result<
 }
 
 pub fn attention(q: &Tensor, k: &Tensor, v: &Tensor, causal: bool) -> Result<Option<Tensor>> {
-    if super::projection_budget() == 0
-        || std::env::var_os("ARCANA_Q4_ROCM").as_deref() != Some("1".as_ref())
-        || std::env::var_os("ARCANA_Q4_PACKED_ONLY").is_some()
-    {
+    if super::projection_budget()? == 0 {
         return Ok(None);
     }
     let (n, heads, d) = q.dims3()?;

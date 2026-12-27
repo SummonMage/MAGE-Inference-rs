@@ -49,6 +49,7 @@ fn check(code: i32, op: &str) -> Result<()> {
 struct Buffer {
     data: *mut f32,
     bytes: usize,
+    _lease: Option<crate::memory::Reservation<'static>>,
 }
 
 impl Buffer {
@@ -58,10 +59,19 @@ impl Buffer {
             .ok_or_else(|| Error::Msg("buffer overflow".into()))?;
         if self.bytes < bytes {
             *self = Self::default();
+            let lease = crate::runtime::Session::current()
+                .map_err(Error::Msg)?
+                .budget()
+                .reserve(bytes as u64)
+                .map_err(|e| Error::Msg(e.to_string()))?;
             let mut data = null_mut();
             // SAFETY: the output pointer is valid, and ownership transfers on success.
             check(unsafe { hipMalloc(&mut data, bytes) }, "allocation")?;
-            *self = Self { data, bytes };
+            *self = Self {
+                data,
+                bytes,
+                _lease: Some(lease),
+            };
         }
         Ok(())
     }
@@ -114,10 +124,18 @@ impl Drop for Context {
     }
 }
 
-fn projection_budget() -> usize {
+fn projection_budget() -> Result<usize> {
+    let session = crate::runtime::Session::current().map_err(Error::Msg)?;
+    if !matches!(session.backend(), "auto" | "rocm")
+        || std::env::var_os("ARCANA_Q4_PACKED_ONLY").is_some()
+        || (session.backend() == "auto"
+            && std::env::var_os("ARCANA_Q4_ROCM").as_deref() != Some("1".as_ref()))
+    {
+        return Ok(0);
+    }
     // Leave space for the rocBLAS handle and scratch allocations.
-    let gib = crate::runtime::Session::current_gib().unwrap_or(4) as usize;
-    gib.saturating_mul(1 << 30).saturating_sub(256 << 20)
+    let gib = session.gib() as usize;
+    Ok(gib.saturating_mul(1 << 30).saturating_sub(256 << 20))
 }
 
 impl Context {
