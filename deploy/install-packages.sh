@@ -1,24 +1,31 @@
 #!/usr/bin/env bash
-# Build the current upstream working trees, including uncommitted changes.
+# Build only the Git objects selected by the trusted release lock.
 set -euo pipefail
+export GIT_NO_LAZY_FETCH=1 GIT_NO_REPLACE_OBJECTS=1
 
 die() { echo "install-packages: $*" >&2; exit 2; }
 usage() {
-    echo "Usage: $0 (--weights DIR | --studio-cache) [--sources DIR] [--dry-run] [executable ...]"
+    echo "Usage: $0 (--weights DIR | --studio-cache | --verify) [--sources DIR] [--pins FILE] [--dry-run] [executable ...]"
 }
 
-sources=$(cd "$(dirname "$0")/../.." && pwd)
-packages=${MAGE_PACKAGES:-"$HOME/.local/share/mage-inference/packages"}
+deploy=$(cd "$(dirname "$0")" && pwd)
+sources=$(cd "$deploy/../.." && pwd)
+pins=$deploy/packages.lock
+packages=$(realpath -ms -- "${MAGE_PACKAGES:-"$HOME/.local/share/mage-inference/packages"}")
 backend=${MAGE_BACKEND:-auto}
 weights=
 studio=false
 dry_run=false
+mode=install
 requested=()
 while (($#)); do
     case $1 in
         --weights) weights=${2:?missing weights directory}; shift ;;
         --studio-cache) studio=true ;;
         --sources) sources=${2:?missing sources directory}; shift ;;
+        --pins) pins=${2:?missing pin file}; shift ;;
+        --verify) mode=verify ;;
+        --print-pins) mode=refresh ;;
         --dry-run) dry_run=true ;;
         -h|--help) usage; exit ;;
         -*) die "unknown option: $1" ;;
@@ -30,9 +37,13 @@ if $studio; then
     [[ -z $weights ]] || die "choose one weight source"
     weights="${XDG_CACHE_HOME:-$HOME/.cache}/arcana/models"
 fi
-[[ -n $weights ]] || die "supply --weights DIR or --studio-cache"
+if [[ $mode == install ]]; then
+    [[ -n $weights ]] || die "supply --weights DIR or --studio-cache"
+    weights=$(realpath -ms -- "$weights")
+else
+    [[ -z $weights && $dry_run == false ]] || die "unexpected installation flags"
+fi
 case $backend in auto|cpu|rocm|vulkan) ;; *) die "invalid MAGE_BACKEND: $backend" ;; esac
-weights=$(realpath -ms -- "$weights")
 sources=$(realpath -ms -- "$sources")
 packages=$(realpath -ms -- "$packages")
 
@@ -64,26 +75,123 @@ triposg-mesh TripoSG-rs mage-mesh.json
 direct3d-refine Direct3D-V3-rs mage-mesh.json
 hunyuan3d Hunyuan3D-rs
 WORKERS
+digest() { sha256sum | cut -d' ' -f1; }
+check_manifest() {
+    jq -es --arg exe "$1" 'length == 1 and (.[0] | .version == 1 and .executable == $exe and
+        (.operations | type == "object" and length > 0))' >/dev/null ||
+        die "invalid manifest for $1"
+}
+declare -A revisions manifest_hashes lock_hashes
+engine=MAGE-Inference-rs
+if [[ $mode == refresh ]]; then
+    ((${#requested[@]} == 0)) || die "refresh the full catalogue together"
+    echo "# repository commit (engine); executable repository commit manifest_sha256 cargo_lock_sha256 (workers)"
+    engine_revision=$(git -C "$sources/$engine" rev-parse --verify HEAD)
+    echo "$engine $engine_revision"
+    for exe in "${all[@]}"; do
+        repo=${repos[$exe]}
+        src=$sources/$repo
+        if [[ ! -v revisions[$repo] ]]; then
+            revision=$(git -C "$src" rev-parse --verify HEAD)
+            revisions[$repo]=$revision
+        fi
+        revision=${revisions[$repo]}
+        object=$revision:${manifests[$exe]}
+        git -C "$src" show "$object" | check_manifest "$exe"
+        manifest_hash=$(git -C "$src" show "$object" | digest)
+        lock_hash=$(git -C "$src" show "$revision:Cargo.lock" | digest)
+        echo "$exe $repo $revision $manifest_hash $lock_hash"
+    done
+    exit
+fi
+
+engine_revision=
+while read -r exe repo revision manifest_hash lock_hash extra; do
+    [[ -n $exe && $exe != \#* ]] || continue
+    if [[ $exe == "$engine" ]]; then
+        [[ -z $engine_revision && -z $revision && $repo =~ ^[a-f0-9]{40}$ ]] || die "bad engine pin"
+        engine_revision=$repo
+        continue
+    fi
+    [[ $exe =~ ^[a-z0-9-]+$ && ${repos[$exe]:-} == "$repo" && -n $repo &&
+       ! -v manifest_hashes[$exe] && $revision =~ ^[a-f0-9]{40}$ &&
+       $manifest_hash =~ ^[a-f0-9]{64}$ && $lock_hash =~ ^[a-f0-9]{64}$ && -z $extra &&
+       ${revisions[$repo]:-$revision} == "$revision" ]] || die "invalid or duplicate pin: $exe"
+    revisions[$repo]=$revision
+    manifest_hashes[$exe]=$manifest_hash
+    lock_hashes[$exe]=$lock_hash
+done < "$pins"
+[[ -n $engine_revision && ${#manifest_hashes[@]} == ${#all[@]} ]] || die "incomplete $pins"
 if ((${#requested[@]} == 0)); then requested=("${all[@]}"); fi
 
+check_digest() {
+    [[ $(digest) == "$1" ]] || die "SHA-256 mismatch: $2"
+}
+
+verify() {
+    local dir=$1
+    [[ -x $dir/bin/$exe && -f $dir/bin/$exe && -L $dir/weights ]] || die "incomplete package: $exe"
+    check_manifest "$exe" < "$dir/mage-package.json"
+    check_digest "${manifest_hashes[$exe]}" "$exe manifest" < "$dir/mage-package.json"
+    jq -es --arg exe "$exe" --arg repo "$repo" --arg revision "$revision" \
+        --arg engine "$engine_revision" --arg manifest "${manifest_hashes[$exe]}" \
+        --arg lock "${lock_hashes[$exe]}" --arg binary "$(digest < "$dir/bin/$exe")" \
+        --arg backend "$(digest < "$dir/backend")" --rawfile policy "$dir/backend" '
+        length == 1 and (.[0] | .version == 1 and .executable == $exe and .repository == $repo
+        and .revision == $revision and .engine_revision == $engine and .manifest_sha256 == $manifest
+        and .cargo_lock_sha256 == $lock and .binary_sha256 == $binary and .backend_sha256 == $backend
+        and (.backend + "\n") == $policy)' "$dir/provenance.json" >/dev/null ||
+        die "provenance or digest mismatch: $exe"
+}
+
 # Check the entire selection before starting any builds.
+declare -A seen
 for exe in "${requested[@]}"; do
-    [[ -n $exe && -v repos[$exe] ]] || die "unknown executable: $exe"
-    src=$sources/${repos[$exe]}
-    manifest=$src/${manifests[$exe]}
-    [[ -f $src/Cargo.toml ]] || die "missing $src/Cargo.toml"
-    jq -e --arg exe "$exe" '.executable == $exe and
-        (.operations | type == "object" and length > 0)' "$manifest" >/dev/null ||
-        die "expected $exe and its operations in $manifest"
+    [[ $exe =~ ^[a-z0-9-]+$ && -v repos[$exe] && ! -v seen[$exe] ]] || die "unknown or duplicate executable: $exe"
+    seen[$exe]=1
+    repo=${repos[$exe]}
+    revision=${revisions[$repo]}
+    if [[ $mode == verify ]]; then
+        verify "$packages/$exe"
+        echo "$exe: verified $revision"
+        continue
+    fi
+    src=$sources/$repo
+    object=$revision:${manifests[$exe]}
+    [[ $(git -C "$src" cat-file -t "$revision") == commit ]] || die "missing commit: $repo@$revision"
+    git -C "$src" cat-file -e "$revision:Cargo.toml"
+    git -C "$src" show "$object" | check_manifest "$exe"
+    git -C "$src" show "$object" | check_digest "${manifest_hashes[$exe]}" "$exe manifest"
+    git -C "$src" show "$revision:Cargo.lock" | check_digest "${lock_hashes[$exe]}" "$exe Cargo.lock"
     if ! $dry_run; then
         $studio || [[ -d $weights/$exe ]] || die "missing weights directory: $weights/$exe"
-        link=$packages/$exe/weights
-        [[ ! -e $link || -L $link ]] || die "refusing to replace $link"
+        [[ ! -e $packages/$exe && ! -L $packages/$exe ]] || die "immutable package exists: $packages/$exe; use a fresh MAGE_PACKAGES"
     fi
 done
+if [[ $mode == verify ]]; then exit 0; fi
+[[ $(git -C "$sources/$engine" cat-file -t "$engine_revision") == commit ]] || die "missing engine commit: $engine_revision"
+extract() {
+    mkdir "$scratch/$1"
+    git -C "$sources/$1" archive --format=tar "$2" | tar -xf - -C "$scratch/$1"
+}
+if ! $dry_run; then
+    mkdir -p "$packages"
+    scratch=$(mktemp -d "$packages/.build.XXXXXXXX")
+    stage=
+    cleanup() {
+        if [[ -n $stage && -d $stage ]]; then
+            chmod u+w "$stage" "$stage/bin" || :
+            rm -r -- "$stage"
+        fi
+        rm -r -- "$scratch"
+    }
+    trap cleanup EXIT
+    extract "$engine" "$engine_revision"
+fi
 
 for exe in "${requested[@]}"; do
-    src=$sources/${repos[$exe]}
+    repo=${repos[$exe]}
+    revision=${revisions[$repo]}
     dest=$packages/$exe
     model=$weights/$exe
     if $studio; then
@@ -103,8 +211,6 @@ for exe in "${requested[@]}"; do
         key=${key//-/_}
         model=$(realpath -ms -- "${!key:-$model}")
     fi
-    target=${CARGO_TARGET_DIR:-"$src/target"}
-    target=$(realpath -ms -- "$target")
     feature=
     if [[ $exe == ideogram && ( $backend == rocm ||
             ( $backend == auto && -r /dev/kfd && -w /dev/kfd ) ) ]]; then
@@ -114,10 +220,14 @@ for exe in "${requested[@]}"; do
             triposg-mesh|direct3d-refine|direct3d-v3-texture) feature=vulkan ;;
         esac
     fi
-    build=(cargo build --release --locked --bin "$exe" --target-dir "$target")
+    build=(cargo build --release --locked --offline --bin "$exe")
     if [[ -n $feature ]]; then build+=(--features "$feature"); fi
-    echo "$src: ${build[*]} -> $dest (backend=$backend, weights=$model)"
+    echo "$repo@$revision (MAGE@$engine_revision): ${build[*]} -> $dest (backend=$backend, weights=$model)"
     if $dry_run; then continue; fi
+    src=$scratch/$repo
+    if [[ ! -d $src ]]; then extract "$repo" "$revision"; fi
+    check_digest "${lock_hashes[$exe]}" "$exe Cargo.lock" < "$src/Cargo.lock"
+    target=$scratch/target-$repo
     (
         cd "$src"
         if [[ $feature == rocm ]]; then
@@ -130,12 +240,27 @@ for exe in "${requested[@]}"; do
                 done
             done
         fi
-        "${build[@]}"
+        "${build[@]}" --target-dir "$target"
     )
-    install -Dm755 "$target/release/$exe" "$dest/bin/$exe"
-    ln -sfnT -- "$model" "$dest/weights"
+    stage=$(mktemp -d "$packages/.stage.XXXXXXXX")
+    install -Dm755 "$target/release/$exe" "$stage/bin/$exe"
+    ln -s -- "$model" "$stage/weights"
     selected=$backend
     if [[ $selected == auto && -n $feature ]]; then selected=$feature; fi
-    printf '%s\n' "$selected" > "$dest/backend"
-    install -m644 "$src/${manifests[$exe]}" "$dest/mage-package.json"
+    printf '%s\n' "$selected" > "$stage/backend"
+    install -m644 "$src/${manifests[$exe]}" "$stage/mage-package.json"
+    jq -n --arg exe "$exe" --arg repo "$repo" --arg revision "$revision" \
+        --arg engine "$engine_revision" --arg manifest "${manifest_hashes[$exe]}" \
+        --arg lock "${lock_hashes[$exe]}" --arg binary "$(digest < "$stage/bin/$exe")" \
+        --arg backend "$(digest < "$stage/backend")" --arg policy "$selected" --arg feature "$feature" \
+        '{version:1, executable:$exe, repository:$repo, revision:$revision, engine_revision:$engine,
+          manifest_sha256:$manifest, cargo_lock_sha256:$lock, binary_sha256:$binary,
+          backend_sha256:$backend, backend:$policy, features:[$feature | select(length>0)]}' \
+        > "$stage/provenance.json"
+    verify "$stage"
+    chmod 555 "$stage" "$stage/bin" "$stage/bin/$exe"
+    chmod 444 "$stage"/{backend,mage-package.json,provenance.json}
+    mv -nT "$stage" "$dest"
+    [[ ! -d $stage ]] || die "package appeared during build: $dest"
+    stage=
 done
