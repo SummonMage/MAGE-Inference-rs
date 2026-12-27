@@ -2,6 +2,23 @@
 
 ## Shared-runtime alignment
 
+Run `python3 -B deploy/matrix.py --fixtures PATH --packages PATH --out NEW_DIR`
+to exercise every operation against installed weights. Each `PATH/<operation>/`
+fixture holds `request.json` (`operation` and `params`) and an `inputs/` directory
+keyed by the operation's input filenames. Use `--operation minilm.embed` for a
+smoke test. The default runs both local and authenticated loopback execution.
+For a separate daemon set `MAGE_MATRIX_URL` and `MAGE_MATRIX_TOKEN`. With
+`--mode remote`, the client needs neither a package root nor local weights.
+
+`--release` requires all operations, both modes, at least four runs and a
+`golden.json` per fixture matching the independent reference output file manifest.
+Reports include first-run and repeat medians, asset checks and available telemetry.
+Keep fixture and output directories private. Set `MAGE_TRACE=1` on the daemon
+to collect remote counters. `--strict-trace` fails if counters are unavailable;
+Linux DRM sampling cannot attribute VRAM for every driver or short-lived job.
+The manual CI workflow needs an offline runner with the sibling repositories,
+Rust toolchains and model fixtures already installed. It never provisions a server.
+
 Run `cargo test --workspace --features candle09` for the shared runtime and daemon.
 For real CPU parity, install `minilm` and `trellis-mesh` with their weights, supply
 `ORT_DYLIB_PATH` and `MAGE_TEST_IMAGE` (a PNG), then run
@@ -21,7 +38,7 @@ instructions below are for the [Ideogram pilot](../IDEOGRAM_V1.md).
   its logical buffers. Tests cover rejection before allocation, release and repeat
   admission, and parity with CPU on the RX 7900 XT. This is not whole-session VRAM
   accounting: it does not cover model weights, other kernels, or driver allocations.
-- `cargo test -p mage-inference-server --test catalogue -- --ignored` uses sibling
+- `cargo test -p mage-inference-server --test catalogue every_worker_operation -- --ignored` uses sibling
   descriptors and fixture executables to check every operation through both the
   local host and authenticated daemon. This tests wiring, not model output.
   Two-machine GPU parity and viewport benchmarks remain unverified.

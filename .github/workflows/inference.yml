@@ -1,0 +1,31 @@
+name: Offline inference acceptance
+on:
+  workflow_dispatch:
+    inputs:
+      release:
+        description: Run full real-checkpoint parity and performance gates
+        type: boolean
+        default: false
+permissions:
+  contents: read
+jobs:
+  acceptance:
+    runs-on: [self-hosted, linux, mage-inference]
+    timeout-minutes: 1440
+    steps:
+      - uses: actions/checkout@v4
+      - name: Verify provisioned model repositories
+        run: |
+          python3 -B deploy/check_operations.py ../arcana
+          deploy/install-packages.sh --dry-run --studio-cache
+          deploy/test-pins.sh
+          python3 -B -m unittest discover -s deploy -p 'test_*.py'
+      - name: Runtime and authenticated dispatch
+        run: |
+          cargo test --offline --locked --workspace --features candle,candle09,onnx,vulkan
+          cargo test --offline --locked -p mage-inference-server --test catalogue every_worker_operation -- --ignored
+      - name: Checkpoint acceptance
+        if: inputs.release
+        run: |
+          python3 -B deploy/matrix.py --fixtures "$MAGE_FIXTURES" --packages "$MAGE_PACKAGES" \
+            --backend "$MAGE_TEST_BACKEND" --release --out "$RUNNER_TEMP/acceptance-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
