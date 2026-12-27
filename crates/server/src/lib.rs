@@ -31,6 +31,7 @@ pub const IDEOGRAM: &str = "ideogram";
 
 struct Service {
     host: Option<Arc<mage_inference::runtime::Host>>,
+    ideogram: Option<Arc<mage_inference::runtime::ideogram::Adapter>>,
     owners: Vec<(String, [u8; 32])>,
     config: Config,
     database: Mutex<Store>,
@@ -59,8 +60,11 @@ pub async fn serve(
         .into_iter()
         .map(|(owner, token)| (owner, Sha256::digest(token.as_bytes()).into()))
         .collect();
+    let host = operations::host(&config);
+    let ideogram = worker::adapter(&config, host.clone()).map(Arc::new);
     let service = Arc::new(Service {
-        host: operations::host(&config),
+        host,
+        ideogram,
         owners,
         database: Mutex::new(Store::open(&config.state_dir)?),
         config,
@@ -217,7 +221,7 @@ async fn capabilities(AppState(s): AppState<Arc<Service>>) -> Json<Capabilities>
             models: vec![],
         });
     };
-    let not_ready = if !worker.provisioned() {
+    let not_ready = if !s.ideogram.as_ref().is_some_and(|a| a.ready()) {
         Some("install the worker and local weights")
     } else {
         worker.budget().err()
@@ -272,10 +276,7 @@ async fn submit(
             &owner.0,
             &request,
             s.config.queue_capacity,
-            s.config
-                .ideogram
-                .as_ref()
-                .is_some_and(config::Ideogram::provisioned),
+            s.ideogram.as_ref().is_some_and(|a| a.ready()),
         )
         .map_err(internal)?;
     admission(&s, admitted)
