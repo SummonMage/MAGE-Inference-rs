@@ -425,12 +425,8 @@ drm_device = "{}"
     (bind, config)
 }
 
-#[tokio::test]
-async fn authenticated_operations_roundtrip_cancel_and_redact() {
-    use mage_inference_client::{Files, Job};
-    use std::sync::atomic::{AtomicBool, Ordering};
-    let f = Fixture::new();
-    let (bind, config) = daemon_config(&f).await;
+async fn operation_fixture(f: &Fixture) -> (String, PathBuf) {
+    let (bind, config) = daemon_config(f).await;
     let text = fs::read_to_string(&config).unwrap();
     fs::write(&config, text.split_once("[ideogram]").unwrap().0).unwrap();
     let pkg = f.root.path().join("packages/copy");
@@ -458,14 +454,17 @@ esac
     )
     .unwrap();
     fs::set_permissions(&exe, fs::Permissions::from_mode(0o755)).unwrap();
-    let mut child = Command::new(env!("CARGO_BIN_EXE_mage-inference-server"))
+    (format!("http://{bind}"), config)
+}
+
+async fn start_operations(f: &Fixture, config: &Path, url: &str) -> tokio::process::Child {
+    let child = Command::new(env!("CARGO_BIN_EXE_mage-inference-server"))
         .arg(config)
-        .env("MAGE_PACKAGES", pkg.parent().unwrap())
+        .env("MAGE_PACKAGES", f.root.path().join("packages"))
         .kill_on_drop(true)
         .spawn()
         .unwrap();
-    let url = format!("http://{bind}");
-    let client = Client::new(&url, A).unwrap();
+    let client = Client::new(url, A).unwrap();
     tokio::time::timeout(Duration::from_secs(3), async {
         while client.capabilities().await.is_err() {
             tokio::time::sleep(Duration::from_millis(20)).await;
@@ -473,6 +472,17 @@ esac
     })
     .await
     .unwrap();
+    child
+}
+
+#[tokio::test]
+async fn authenticated_operations_roundtrip_cancel_and_redact() {
+    use mage_inference_client::{Files, Job};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let f = Fixture::new();
+    let (url, config) = operation_fixture(&f).await;
+    let mut child = start_operations(&f, &config, &url).await;
+    let client = Client::new(&url, A).unwrap();
     assert!(Client::new(&url, B).unwrap().operations().await.is_err());
     assert!(client.capabilities().await.unwrap().models.is_empty());
     let http = reqwest::Client::new();
@@ -542,6 +552,164 @@ esac
     .unwrap();
     assert_eq!(result.unwrap_err(), "cancelled");
     tokio::time::sleep(Duration::from_millis(200)).await;
+    child.kill().await.unwrap();
+}
+
+#[tokio::test]
+async fn durable_operations_replay_ranges_ownership_and_quota() {
+    use mage_inference_client::{Files, v2};
+    use mage_inference_protocol::{Accepted, SHA256_HEADER, VERSION_HEADER};
+    use sha2::{Digest, Sha256};
+    let f = Fixture::new();
+    let (url, config) = operation_fixture(&f).await;
+    let mut text = fs::read_to_string(&config).unwrap();
+    text.push_str(&format!(
+        "bob = \"{B}\"\n[operation_quota]\nactive_per_owner = 2\n"
+    ));
+    fs::write(&config, text).unwrap();
+    let mut child = start_operations(&f, &config, &url).await;
+    let http = reqwest::Client::new();
+    let key = Id::new_v4();
+    let payload = vec![42; 500];
+    let frame = |id, op: &str| {
+        let files = if op == "copy" {
+            Files::from([("input".to_string(), payload.clone())])
+        } else {
+            Files::new()
+        };
+        v2::encode(
+            &(id, op, serde_json::json!({})),
+            &files,
+        )
+        .unwrap()
+    };
+    let bytes = frame(key, "copy");
+    let digest = format!("{:x}", Sha256::digest(&bytes));
+    let upload = format!("{url}/v2/uploads/{key}");
+    let auth =
+        |r: reqwest::RequestBuilder, token: &str| r.bearer_auth(token).header(VERSION_HEADER, "2");
+    let put = |start: usize, end: usize| {
+        auth(http.put(&upload), A)
+            .header(
+                "Content-Range",
+                format!("bytes {start}-{}/{}", end - 1, bytes.len()),
+            )
+            .header(SHA256_HEADER, &digest)
+            .body(bytes[start..end].to_vec())
+    };
+    let finish = || auth(http.post(format!("{upload}/submit")), A).header(SHA256_HEADER, &digest);
+    let submit = |id: Id, op: &str| {
+        auth(http.post(format!("{url}/v2/jobs")), A)
+            .header("Content-Type", v2::MEDIA)
+            .header("Idempotency-Key", id.to_string())
+            .body(frame(id, op))
+    };
+    let status = |id| auth(http.get(format!("{url}/v2/jobs/{id}")), A);
+    let poll = |id, state: State| async move {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let job = status(id)
+                    .send()
+                    .await
+                    .unwrap()
+                    .json::<v2::Status>()
+                    .await
+                    .unwrap();
+                if job.state == state {
+                    break job;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap()
+    };
+    assert_eq!(put(0, 30).send().await.unwrap().status(), 200);
+    assert_eq!(put(0, 30).send().await.unwrap().status(), 200);
+    assert_eq!(put(31, 40).send().await.unwrap().status(), 409);
+    assert_eq!(finish().send().await.unwrap().status(), 409);
+    assert_eq!(
+        auth(http.get(&upload), B).send().await.unwrap().status(),
+        404
+    );
+    child.kill().await.unwrap();
+    child = start_operations(&f, &config, &url).await;
+    let cursor = auth(http.get(&upload), A)
+        .send()
+        .await
+        .unwrap()
+        .json::<serde_json::Value>()
+        .await
+        .unwrap();
+    assert_eq!(cursor["offset"], 30);
+    assert_eq!(put(30, bytes.len()).send().await.unwrap().status(), 200);
+    let blocked = submit(Id::new_v4(), "wait")
+        .send()
+        .await
+        .unwrap()
+        .json::<Accepted>()
+        .await
+        .unwrap()
+        .job_id;
+    poll(blocked, State::Running).await;
+    let queued = finish()
+        .send()
+        .await
+        .unwrap()
+        .json::<Accepted>()
+        .await
+        .unwrap()
+        .job_id;
+    assert_eq!(
+        submit(Id::new_v4(), "copy").send().await.unwrap().status(),
+        429
+    );
+    assert_eq!(submit(key, "error").send().await.unwrap().status(), 409);
+    for r in [
+        http.get(format!("{url}/v2/jobs/{queued}")),
+        http.get(format!("{url}/v2/jobs/{queued}/result")),
+        http.post(format!("{url}/v2/jobs/{queued}/cancel")),
+    ] {
+        assert_eq!(auth(r, B).send().await.unwrap().status(), 404);
+    }
+    child.kill().await.unwrap();
+    child = start_operations(&f, &config, &url).await;
+    assert_eq!(
+        poll(blocked, State::Failed).await.failure.unwrap().code,
+        "interrupted"
+    );
+    assert_eq!(poll(queued, State::Succeeded).await.request_id, key);
+    for retry in [submit(key, "copy"), finish()] {
+        assert_eq!(
+            retry
+                .send()
+                .await
+                .unwrap()
+                .json::<Accepted>()
+                .await
+                .unwrap()
+                .job_id,
+            queued
+        );
+    }
+    let result = || auth(http.get(format!("{url}/v2/jobs/{queued}/result")), A);
+    let whole = result().send().await.unwrap().bytes().await.unwrap();
+    let part = result().header("Range", "bytes=7-").send().await.unwrap();
+    assert_eq!(part.status(), 206);
+    assert_eq!(
+        part.headers()[SHA256_HEADER],
+        format!("{:x}", Sha256::digest(&whole))
+    );
+    assert_eq!(part.bytes().await.unwrap(), whole[7..]);
+    assert_eq!(
+        result()
+            .header("Range", "bytes=99999-")
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        416
+    );
     child.kill().await.unwrap();
 }
 
