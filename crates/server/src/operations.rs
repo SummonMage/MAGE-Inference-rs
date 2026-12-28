@@ -198,6 +198,11 @@ pub(super) async fn run(
                     if let Some(record) = stage.strip_prefix("MAGE_TRACE ") {
                         if let Ok(data) = serde_json::from_str::<serde_json::Value>(record) {
                             let mut public = serde_json::json!({});
+                            if let Some(backend @ ("cpu" | "vulkan" | "cuda")) =
+                                data["backend"].as_str()
+                            {
+                                public["backend"] = backend.into();
+                            }
                             for field in ["elapsed_ms", "peak_ram_bytes", "peak_vram_bytes",
                                           "uploaded_bytes", "readback_bytes", "cpu_fallbacks", "budget_gib"] {
                                 public[field] = data[field].as_u64().into();

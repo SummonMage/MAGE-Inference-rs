@@ -38,7 +38,34 @@ impl Linear {
     }
 
     pub fn forward(&self, input: Tensor<3>) -> Tensor<3> {
+        #[cfg(feature = "vulkan")]
+        if mage_inference::runtime::Session::current().is_ok_and(|session| {
+            session.gib() > 0 && matches!(session.backend(), "auto" | "vulkan")
+        }) {
+            match self.project(&input) {
+                Ok(output) => return output,
+                Err(_) => mage_inference::runtime::trace::transfer(0, 0, true),
+            }
+        }
         module::linear(input, self.weight.clone(), Some(self.bias.clone()))
+    }
+
+    #[cfg(feature = "vulkan")]
+    fn project(&self, input: &Tensor<3>) -> std::io::Result<Tensor<3>> {
+        let gpu = mage_inference::dispatch::Vulkan::shared()?;
+        let [batch, tokens, inner] = input.dims();
+        let [_, width] = self.weight.dims();
+        let x = input.to_data();
+        let w = self.weight.clone().transpose().into_data();
+        let output = gpu.project(
+            x.as_slice::<f32>().map_err(std::io::Error::other)?,
+            w.as_slice::<f32>().map_err(std::io::Error::other)?,
+            inner,
+        )?;
+        Ok(Tensor::<3>::from_data(
+            TensorData::new(output, [batch, tokens, width]),
+            &Device::flex(),
+        ) + self.bias.clone().reshape([1, 1, width]))
     }
 }
 

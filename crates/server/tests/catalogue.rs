@@ -33,7 +33,11 @@ fn case(operation: &str, descriptor: &Value, enabled: bool) -> (Job, Files) {
     };
     if let Some(params) = descriptor["params"].as_object() {
         for (name, kind) in params {
-            job.params[name] = match kind.as_str().unwrap() {
+            let kind = kind.as_str().unwrap();
+            if !enabled && kind.ends_with('?') {
+                continue;
+            }
+            job.params[name] = match kind.strip_suffix('?').unwrap_or(kind) {
                 "string" => json!(format!("test {name}")),
                 "u32" => json!(42),
                 "u64" => json!(4294967296_u64),

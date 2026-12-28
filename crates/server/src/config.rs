@@ -55,7 +55,8 @@ pub struct Ideogram {
 #[derive(Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Backend {
-    Rocm,
+    Auto,
+    Cpu,
     Vulkan,
 }
 
@@ -141,7 +142,7 @@ impl Config {
             worker.drm_device.as_ref().is_none_or(|p| p.is_absolute()),
             "drm_device must be absolute"
         );
-        if matches!(worker.backend, Backend::Vulkan) {
+        if !matches!(worker.backend, Backend::Cpu) {
             ensure!(
                 worker.gpu_index == 0,
                 "pinned Vulkan worker picks device zero; expose only the chosen GPU via the Vulkan driver/service"
@@ -172,6 +173,9 @@ impl Ideogram {
     }
 
     pub fn budget(&self) -> Result<u64, &'static str> {
+        if matches!(self.backend, Backend::Cpu) {
+            return Ok(0);
+        }
         match self
             .read_counter("mem_info_vram_total")
             .zip(self.vram_used())
@@ -204,7 +208,7 @@ mod tests {
             worker_revision: WORKER_REVISION.into(),
             weights_identity: "test".into(),
             gpu_index: 0,
-            backend: Backend::Rocm,
+            backend: Backend::Vulkan,
             vram_cap_gib: 10,
             vram_reserve_gib: 2,
             fallback_budget_gib: None,
@@ -222,5 +226,7 @@ mod tests {
             fs::write(counters.path().join("mem_info_vram_used"), used.to_string()).unwrap();
             assert_eq!(worker.budget().ok(), expected);
         }
+        worker.backend = Backend::Cpu;
+        assert_eq!(worker.budget(), Ok(0));
     }
 }

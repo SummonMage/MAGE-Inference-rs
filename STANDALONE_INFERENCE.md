@@ -152,7 +152,7 @@ Measure the benefit rather than assuming that a remote job will finish faster.
 Add a Cargo workspace around the existing root package. Put `protocol`, `client` and `server`
 under `crates/`. Keep scheduling inside the server until another consumer needs it. Both the
 client and server depend on the protocol. Neither the protocol nor the client needs Candle,
-ROCm, Vulkan or Bevy. The server launches installed workers; do not link Studio into the
+Vulkan or Bevy. The server launches installed workers; do not link Studio into the
 service or introduce a dependency from the engine library back to a model repository.
 
 ### Pilot delivery sequence

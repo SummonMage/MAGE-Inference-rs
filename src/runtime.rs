@@ -41,6 +41,26 @@ impl Session {
         env::var("ARCANA_VRAM_GIB").ok()?.parse().ok()
     }
 
+    fn capped(&self, gib: u32) -> Self {
+        let gib = gib.min(self.gib);
+        Self {
+            gib,
+            backend: if gib == 0 { "cpu".into() } else { self.backend.clone() },
+            budget: Arc::clone(&self.budget),
+        }
+    }
+
+    #[cfg(feature = "vulkan")]
+    pub(crate) fn check_vulkan() -> std::io::Result<()> {
+        if env::var_os("ARCANA_VRAM_GIB").is_some() || env::var_os("MAGE_BACKEND").is_some() {
+            let session = Self::current().map_err(std::io::Error::other)?;
+            if !matches!(session.backend(), "vulkan" | "auto") {
+                return Err(std::io::Error::other("Vulkan not allowed by MAGE device lease"));
+            }
+        }
+        Ok(())
+    }
+
     /// Explicitly scoped workers share admission between device implementations.
     /// Standalone kernel tests without an engine lease use the device's own limits.
     #[cfg(feature = "vulkan")]
@@ -66,9 +86,14 @@ impl Session {
     fn from_env() -> Result<Self, String> {
         let gib = match env::var("ARCANA_VRAM_GIB") {
             Ok(v) => v.parse().map_err(|_| "Invalid VRAM budget")?,
-            Err(_) => 0,
+            Err(env::VarError::NotPresent) => 0,
+            Err(_) => return Err("Invalid VRAM budget".into()),
         };
-        let backend = env::var("MAGE_BACKEND").unwrap_or_else(|_| "auto".into());
+        let backend = match env::var("MAGE_BACKEND") {
+            Ok(backend) => backend,
+            Err(env::VarError::NotPresent) => "auto".into(),
+            Err(_) => return Err("Invalid backend".into()),
+        };
         let mut session = Self::new(gib, backend.clone())?;
         if Self::current_gib().is_none() {
             session.backend = backend;
@@ -79,14 +104,18 @@ impl Session {
     fn new(gib: u32, backend: String) -> Result<Self, String> {
         if !matches!(
             backend.as_str(),
-            "auto" | "cpu" | "rocm" | "cuda" | "vulkan"
+            "auto" | "cpu" | "cuda" | "vulkan"
         ) {
             return Err(format!("Unknown inference backend: {backend}"));
         }
         let gib = if backend == "cpu" { 0 } else { gib };
         Ok(Self {
             gib,
-            backend: if gib == 0 { "cpu".into() } else { backend },
+            backend: match (gib, backend.as_str()) {
+                (0, _) => "cpu".into(),
+                (_, "auto") => "vulkan".into(),
+                _ => backend,
+            },
             budget: Arc::new(Budget::new(u64::from(gib) << 30)),
         })
     }
@@ -264,7 +293,7 @@ impl Host {
                 job.operation
             )
         })?;
-        self.execute(&job.operation, binding, cancel, status, None, |dir, cmd| {
+        self.execute(&job.operation, binding, &binding.session, cancel, status, None, |dir, cmd| {
             binding.op.prepare(&job, dir, cmd)
         })
     }
@@ -273,6 +302,7 @@ impl Host {
         &self,
         operation: &str,
         binding: &Binding,
+        session: &Session,
         cancel: &AtomicBool,
         status: &dyn Fn(String),
         stderr_line: Option<LineHandler>,
@@ -284,7 +314,6 @@ impl Host {
             verify_file(&binding.exe, expected)?;
         }
         let mut cmd = Command::new(&binding.exe);
-        let session = &binding.session;
         cmd.current_dir(&dir)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
@@ -302,18 +331,6 @@ impl Host {
         }
         cmd.env("ARCANA_VRAM_GIB", session.gib.to_string())
             .env("MAGE_BACKEND", &session.backend)
-            .env(
-                "ARCANA_Q4_ROCM",
-                if session.backend == "rocm" { "1" } else { "0" },
-            )
-            .env(
-                "ARCANA_Q4_VULKAN",
-                if session.backend == "vulkan" {
-                    "1"
-                } else {
-                    "0"
-                },
-            )
             .env(
                 "ARCANA_GENERATOR_Q4",
                 env::var("ARCANA_GENERATOR_Q4").unwrap_or_else(|_| "0".into()),
@@ -347,6 +364,9 @@ impl Host {
             .reserve(u64::from(session.gib) << 30)
             .map_err(error)?;
         status(format!("Running {operation}"));
+        if cancel.load(Ordering::Relaxed) {
+            return Err("Cancelled".into());
+        }
         let stdout = launch(cmd, cancel, status, session, stderr_line)?;
         let mut remaining = (512usize << 20) - stdout.len();
         let mut files = Files::from([("stdout".into(), stdout)]);
@@ -374,12 +394,15 @@ impl Operation {
         cmd: &mut Command,
     ) -> Result<BTreeSet<String>, String> {
         let params = job.params.as_object().ok_or("Expected parameter object")?;
-        if self.params.len() != params.len() {
-            return Err("Incorrect parameter count".into());
+        if params.keys().any(|key| !self.params.contains_key(key)) {
+            return Err("Unknown package parameter".into());
         }
         for (key, kind) in &self.params {
+            if kind.ends_with('?') && !params.contains_key(key) {
+                continue;
+            }
             let v = params.get(key).ok_or_else(|| format!("Missing {key}"))?;
-            let valid = match kind.as_str() {
+            let valid = match kind.strip_suffix('?').unwrap_or(kind) {
                 "string" => v
                     .as_str()
                     .is_some_and(|s| s.len() <= 65536 && !s.contains('\0')),
@@ -404,10 +427,11 @@ impl Operation {
                         .as_ref()
                         .or(unless.as_ref())
                         .ok_or("Missing condition")?;
-                    let enabled = params
-                        .get(key)
-                        .and_then(Value::as_bool)
-                        .unwrap_or_else(|| job.inputs.contains_key(key));
+                    let enabled = if self.params.contains_key(key) {
+                        params.get(key).is_some_and(|v| v.as_bool().unwrap_or(true))
+                    } else {
+                        job.inputs.contains_key(key)
+                    };
                     if enabled == when.is_some() {
                         stack.extend(args.iter().rev());
                     }
@@ -613,6 +637,25 @@ mod tests {
     }
 
     #[test]
+    fn optional_seed_checks_type_and_presence_including_zero() {
+        let op: Operation = serde_json::from_str(
+            r#"{"args":[{"if":"seed","args":["--seed","$seed"]},"!result.json"],"params":{"seed":"u64?"}}"#,
+        ).unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let args = |params| {
+            let job = Job { operation: "test.run".into(), params, inputs: Files::new() };
+            let mut cmd = Command::new("worker");
+            op.prepare(&job, tmp.path(), &mut cmd)?;
+            Ok::<_, String>(cmd.get_args().map(|s| s.to_string_lossy().into_owned()).collect::<Vec<_>>())
+        };
+        assert_eq!(args(serde_json::json!({})).unwrap().len(), 1);
+        assert_eq!(&args(serde_json::json!({"seed":0})).unwrap()[..2], ["--seed", "0"]);
+        for bad in [serde_json::json!({"seed":null}), serde_json::json!({"seed":-1}), serde_json::json!({"other":42})] {
+            assert!(args(bad).is_err());
+        }
+    }
+
+    #[test]
     fn all_backend_threads_share_worker_lease() {
         let session = Session::enter().unwrap();
         std::thread::spawn(move || {
@@ -622,7 +665,8 @@ mod tests {
 
     #[test]
     fn zero_budget_disables_acceleration() {
-        let session = Session::new(0, "rocm".into()).unwrap();
+        let session = Session::new(0, "auto".into()).unwrap();
+        assert_eq!(Session::new(16, "auto".into()).unwrap().backend(), "vulkan");
         assert_eq!(session.backend(), "cpu");
         assert!(session.budget().reserve(1).is_err());
         assert_eq!(Session::new(16, "cpu".into()).unwrap().gib(), 0);

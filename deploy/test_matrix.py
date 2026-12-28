@@ -28,11 +28,11 @@ class MatrixTests(unittest.TestCase):
         self.addCleanup(env.stop)
 
     def bridge(self, cmd, *, env, **kwargs):
-        self.assertEqual(cmd, m.BRIDGE)
         self.assertEqual(env['MAGE_TRACE'], '1')
         case = Path(env['MAGE_CASE'])
         request = m.read(case / 'request.json')
         mode = request['mode']
+        self.assertEqual(cmd, m.REMOTE if mode == 'remote' else m.BRIDGE)
         self.assertEqual('MAGE_PACKAGES' in env, mode != 'remote')
         modes = ['local', 'remote'] if mode == 'both' else [mode]
         m.write(case / 'capabilities.json', {x: ['minilm.embed'] for x in modes})
@@ -43,7 +43,8 @@ class MatrixTests(unittest.TestCase):
                 m.write(case / tag / 'embeddings.json', [[0.25] * 384])
                 (case / f'{tag}.seconds').write_text(str(i + 1))
                 if x == 'local':
-                    m.write(case / f'{tag}.trace.json', dict.fromkeys(m.FIELDS, 0))
+                    m.write(case / f'{tag}.trace.json', dict(dict.fromkeys(m.FIELDS, 0),
+                                                             backend="cpu", budget_gib=0))
 
     def execute(self, *args):
         with (patch.object(m.subprocess, 'run', self.bridge),
@@ -65,7 +66,8 @@ class MatrixTests(unittest.TestCase):
         for args in [self.one, ['--runs', '1'], ['--mode', 'local']]:
             with self.assertRaises(SystemExit):
                 self.execute(*self.local, '--release', *args)
-        self.assertEqual(self.execute(*self.local, '--release'), 1)
+        self.assertEqual(self.execute(*self.local, '--release', '--mode', 'local',
+                                      '--backend', 'cpu'), 1)
         self.assertIn('golden.json', m.read(self.out / 'report.json')['errors']['minilm.embed'])
 
     def test_remote_only_requires_credentials_not_packages(self):
@@ -89,6 +91,42 @@ class MatrixTests(unittest.TestCase):
         m.write(self.fixture / 'golden.json', {'embeddings.json': 'wrong'})
         self.assertEqual(self.execute(*self.local, *self.one), 1)
         self.assertIn('golden', m.read(self.out / 'report.json')['errors']['minilm.embed'])
+
+    def test_remote_limits(self):
+        self.assertEqual(self.execute(*self.one, *self.local), 0)
+        case = self.out / 'minilm.embed'
+        path = case / 'remote-0.trace.json'
+        trace = dict(dict.fromkeys(m.FIELDS, 0), backend="vulkan", budget_gib=1)
+        for change, error in [({"peak_vram_bytes": (1 << 30) + 1}, "peak VRAM"),
+                              ({"cpu_fallbacks": 1}, "fallback"),
+                              ({"backend": "cpu"}, "expected backend"),
+                              ({"budget_gib": 2}, "requested budget")]:
+            m.write(path, trace | change)
+            with self.assertRaisesRegex(ValueError, error):
+                m.collect(case, 'minilm.embed', ['remote'], 1, True, None, "vulkan", 1)
+        m.write(path, trace | {"backend": "cpu", "budget_gib": 0, "peak_vram_bytes": None})
+        m.collect(case, 'minilm.embed', ['remote'], 1, True, None, "cpu", 0)
+
+    def test_approved_limits(self):
+        self.assertEqual(self.execute(*self.one, *self.local), 0)
+        result = m.read(self.out / 'report.json')['operations']['minilm.embed']
+        limits = dict(result['timing']['local'], peak_ram_bytes=0, peak_vram_bytes=0,
+                      uploaded_bytes=0, readback_bytes=0)
+        m.check_limits(result, 'local', limits)
+        for key in limits:
+            with self.assertRaisesRegex(ValueError, key):
+                m.check_limits(result, 'local', {k: v for k, v in limits.items() if k != key})
+        with self.assertRaisesRegex(ValueError, 'repeat_median_ms'):
+            m.check_limits(result, 'local', limits | {'repeat_median_ms': 1})
+
+    def test_hunyuan_worker_output(self):
+        data = {"positions": [[0, 0, 0], [0, 1, 0], [1, 0, 0]], "indices": [0, 1, 2]}
+        m.write(self.root / "result.json", data)
+        self.assertEqual(m.inspect("hunyuan3d.mesh", self.root)["faces"], 1)
+        for indices in [[0, 1], [0, 1, 3]]:
+            m.write(self.root / "result.json", data | {"indices": indices})
+            with self.assertRaises(ValueError):
+                m.inspect("hunyuan3d.mesh", self.root)
 
     def test_artifact_shapes(self):
         path = self.root / 'result.glb'

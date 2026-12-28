@@ -53,6 +53,113 @@ impl Vulkan {
     ) -> Result<Vec<f32>> {
         self.gpu.attention(shape, q, k, v)
     }
+    pub fn attention_causal(
+        &self,
+        shape: crate::attention::AttentionShape,
+        q: &[f32],
+        k: &[f32],
+        v: &[f32],
+    ) -> Result<Vec<f32>> {
+        self.gpu.attention_causal(shape, q, k, v)
+    }
+
+    /// Row-major input [rows, inner] times transposed weights [cols, inner].
+    pub fn project(&self, input: &[f32], weights: &[f32], inner: usize) -> Result<Vec<f32>> {
+        if inner == 0 || weights.is_empty() || !weights.len().is_multiple_of(inner) {
+            return Err(Error::other("invalid dense projection dimensions"));
+        }
+        self.tiles(
+            input,
+            inner,
+            weights.len() / inner,
+            inner * 4,
+            |x, start, n| {
+                let rows = x.len() / inner;
+                let mut graph = Graph::new(self);
+                let w = graph.upload(bytemuck::cast_slice(
+                    &weights[start * inner..(start + n) * inner],
+                ))?;
+                let x = graph.upload(bytemuck::cast_slice(x))?;
+                let y = graph.alloc(rows * n)?;
+                let shape = graph.upload_with(
+                    bytemuck::cast_slice(&[rows as u32, n as u32, inner as u32]),
+                    Usage::UNIFORM,
+                )?;
+                graph.run(
+                    include_str!("../resident/f32_projection.wgsl"),
+                    "project",
+                    &[&w, &x, &y, &shape],
+                    [n.div_ceil(64) as u32, rows.div_ceil(64) as u32, 1],
+                )?;
+                graph.read(&y)
+            },
+        )
+    }
+
+    pub fn project_q4(
+        &self,
+        input: &[f32],
+        weights: &[u8],
+        inner: usize,
+        cols: usize,
+    ) -> Result<Vec<f32>> {
+        use crate::q4::Matrix;
+        let matrix = Matrix::new(weights, inner, cols)?;
+        let stride = matrix.bytes().len() / cols;
+        self.tiles(input, inner, cols, stride, |x, start, n| {
+            let bytes = &weights[start * stride..(start + n) * stride];
+            self.gpu.project(&Matrix::new(bytes, inner, n)?, x)
+        })
+    }
+
+    // Keep input, weights, output and staging within both the storage binding
+    // limit and the session lease. Split only independent rows/columns, never K.
+    fn tiles(
+        &self,
+        input: &[f32],
+        inner: usize,
+        cols: usize,
+        stride: usize,
+        run: impl Fn(&[f32], usize, usize) -> Result<Vec<f32>>,
+    ) -> Result<Vec<f32>> {
+        if input.is_empty() || cols == 0 || !input.len().is_multiple_of(inner) {
+            return Err(Error::other("invalid projection shape"));
+        }
+        let limits = self.limits();
+        let bytes = limits
+            .max_storage_buffer_binding_size
+            .min(limits.max_buffer_size)
+            .min((u64::from(self.session.gib()) << 30) / 5) as usize;
+        let groups = limits.max_compute_workgroups_per_dimension as usize;
+        let width = cols.min(bytes / stride).min(groups * 32);
+        if width == 0 || inner.max(width) > bytes / 4 {
+            return Err(Error::other("projection row exceeds Vulkan binding limit"));
+        }
+        let height = (bytes / 4 / inner.max(width)).min(groups * 16);
+        let rows = input.len() / inner;
+        if width == cols && height >= rows {
+            return run(input, 0, cols);
+        }
+        let len = rows
+            .checked_mul(cols)
+            .ok_or_else(|| Error::other("projection overflow"))?;
+        let mut result = Vec::new();
+        result.try_reserve_exact(len).map_err(Error::other)?;
+        result.resize(len, 0.);
+        for (x, out) in input
+            .chunks(height * inner)
+            .zip(result.chunks_mut(height * cols))
+        {
+            for start in (0..cols).step_by(width) {
+                let n = width.min(cols - start);
+                let tile = run(x, start, n)?;
+                for (row, values) in out.chunks_exact_mut(cols).zip(tile.chunks_exact(n)) {
+                    row[start..start + n].copy_from_slice(values);
+                }
+            }
+        }
+        Ok(result)
+    }
     pub fn wait(&self) -> Result<()> {
         self.gpu
             .device()
@@ -108,6 +215,10 @@ impl<'a> Graph<'a> {
     }
 
     pub fn upload(&self, data: &[u8]) -> Result<Buffer> {
+        self.upload_with(data, Usage::STORAGE | Usage::COPY_SRC)
+    }
+
+    fn upload_with(&self, data: &[u8], usage: Usage) -> Result<Buffer> {
         let lease = self.reserve(data.len() as u64)?;
         let raw = self
             .gpu
@@ -116,7 +227,7 @@ impl<'a> Graph<'a> {
             .create_buffer_init(&wgpu::util::BufferInitDescriptor {
                 label: None,
                 contents: data,
-                usage: Usage::STORAGE | Usage::COPY_SRC,
+                usage,
             });
         crate::runtime::trace::transfer(data.len() as u64, 0, false);
         Ok(Buffer { raw, lease })

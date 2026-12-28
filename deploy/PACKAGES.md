@@ -24,6 +24,11 @@ prints the build plan without requiring weights or writing files. For installati
 provide one directory per executable, e.g. `/srv/models/trellis-mesh`. Weights are
 never uploaded, downloaded or copied.
 
+Package parameter types may end in `?` for optional values. Guard their
+arguments with `{"if":"seed","args":["--seed","$seed"]}`. For example,
+`hunyuan3d.mesh` accepts `seed: u64?` for repeatable validation. Omitting it
+preserves random sampling; zero is a valid explicit seed.
+
 For `minilm.embed`, install `minilm` from `MiniLM-rs`. Place the all-MiniLM-L6-v2
 `config.json`, `tokenizer.json` and `model.safetensors` in `/srv/models/minilm`
 on the inference host when using `--weights /srv/models`.
@@ -31,10 +36,16 @@ on the inference host when using `--weights /srv/models`.
 Each `$MAGE_PACKAGES/<exe>/` contains `bin/<exe>`, `mage-package.json` (from
 `mage-mesh.json` for the three geometry workers `trellis-mesh`, `triposg-mesh` and
 `direct3d-refine`), `backend`, `provenance.json` and a `weights` symlink. Set `MAGE_BACKEND` before
-installation to record `cpu`, `rocm`, `vulkan` or `auto` (default). Auto enables
-Ideogram's ROCm feature when `/dev/kfd` is readable and writable, and Vulkan for
-TripoSG, PartCrafter, Direct3D-S2 and Direct3D-V3. Backend support depends on the worker. Restart the host
+installation to record `cpu`, `vulkan` or `auto` (default). Auto and Vulkan enable the
+`vulkan` feature on workers that expose it, including Ideogram. Workers that link
+Vulkan unconditionally need no feature flag. Use `cpu` for CPU-only execution.
+Refresh pre-Vulkan worker and engine pins before a GPU build. Restart the host
 with the same `MAGE_PACKAGES` and read access to the linked directories.
+
+For Vulkan U²-Net and Hunyuan3D, set `ORT_DYLIB_PATH` to ONNX Runtime 1.24
+with the WebGPU provider built in or installed alongside it. MAGE selects
+Dawn's Vulkan backend and checks graph placement. Graphs with no WebGPU nodes
+fail; mixed graphs report CPU participation in strict traces.
 
 ## Verify and upgrade
 

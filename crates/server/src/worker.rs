@@ -21,7 +21,8 @@ pub(super) fn adapter(config: &crate::Config, host: Option<Arc<Host>>) -> Option
         return host.map(Adapter::installed);
     }
     let backend = match worker.backend {
-        Backend::Rocm => "rocm",
+        Backend::Auto => "auto",
+        Backend::Cpu => "cpu",
         Backend::Vulkan => "vulkan",
     };
     Adapter::legacy(config.state_dir.clone(), worker.executable.clone(), worker.weights.clone(),
@@ -100,8 +101,7 @@ fn progress(line: &str, send: &watch::Sender<Report>) {
             report.progress = Some(event);
         });
     }
-    if ["out of memory", "Out of memory", "OUT_OF_DEVICE_MEMORY",
-        "hipErrorOutOfMemory", "HSA_STATUS_ERROR_OUT_OF_RESOURCES"]
+    if ["out of memory", "Out of memory", "OUT_OF_DEVICE_MEMORY", "OUT_OF_HOST_MEMORY"]
         .iter().any(|marker| line.contains(marker)) {
         send.send_modify(|report| report.oom = true);
     }
@@ -152,7 +152,7 @@ async fn run(
     } = job.parameters;
     let request = Request {
         prompt: request.prompt.clone(), seed, width, height, steps,
-        gib: budget as u32, gpu_index: worker.gpu_index, lease,
+        gib: budget as u32, lease,
     };
     let started = Instant::now();
     let (send, mut latest) = watch::channel(Report::default());

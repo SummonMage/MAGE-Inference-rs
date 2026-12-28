@@ -5,6 +5,7 @@ import hashlib
 import json
 import math
 import os
+import platform
 from pathlib import Path
 import shutil
 import statistics
@@ -22,6 +23,8 @@ FIELDS = ("peak_ram_bytes", "peak_vram_bytes", "cpu_fallbacks",
           "uploaded_bytes", "readback_bytes", "elapsed_ms")
 BRIDGE = ["cargo", "test", "--locked", "--offline", "-p", "mage-inference-server",
           "--test", "catalogue", "checkpoint_matrix", "--", "--ignored", "--exact", "--nocapture"]
+REMOTE = ["cargo", "run", "--locked", "--offline", "-p", "mage-inference-client",
+          "--no-default-features", "--example", "remote_matrix"]
 
 
 def require(condition, message):
@@ -106,6 +109,11 @@ def inspect(op, folder):
         return {"score": review["score"]}
     if op == "hunyuan3d.mesh":
         obj = read(folder / "result.json")
+        if "positions" in obj or "indices" in obj:
+            indices = obj["indices"]
+            require(isinstance(indices, list) and len(indices) % 3 == 0,
+                    "incomplete triangle indices")
+            return mesh(obj["positions"], [indices[i:i+3] for i in range(0, len(indices), 3)])
         return mesh(obj["vertices"], obj["faces"])
     if op.endswith((".mesh", ".bake", ".refine", ".texture")):
         return glb(folder / "result.glb")
@@ -123,7 +131,7 @@ def inspect(op, folder):
     return info
 
 
-def collect(case, op, modes, runs, strict, expected, backend="auto"):
+def collect(case, op, modes, runs, strict, expected, backend="auto", vram_gib=None):
     capabilities = read(case / "capabilities.json")
     samples = []
     for n in range(runs):
@@ -138,24 +146,53 @@ def collect(case, op, modes, runs, strict, expected, backend="auto"):
                 require(expected == output, f"{tag} differs from golden")
             trace_path = case / f"{tag}.trace.json"
             trace = read(trace_path) if trace_path.exists() else {}
-            if mode == "local" and backend != "auto":
-                require(trace.get("backend") == backend, f"expected local backend {backend}")
+            actual = trace.get("backend")
+            if backend != "auto" and (mode == "local" or actual or strict):
+                require(actual == backend, f"{tag}: expected backend {backend}")
             metrics = {key: trace.get(key) for key in FIELDS}
             for key, value in metrics.items():
+                if key == "peak_vram_bytes" and actual == "cpu" and value is None:
+                    continue  # No DRM allocation is expected for CPU workers.
                 require((value is None and not strict) or (type(value) is int and value >= 0),
                         f"{tag}: missing or invalid {key}")
+            if strict:
+                require(actual in ("cpu", "cuda", "vulkan"), f"{tag}: unknown backend")
+                require(metrics["cpu_fallbacks"] == 0, f"{tag}: unexpected CPU fallback")
+            budget = trace.get("budget_gib")
+            if budget is not None or strict:
+                require(type(budget) is int and budget >= 0, f"{tag}: invalid budget")
+                if vram_gib is not None:
+                    require(budget <= vram_gib, f"{tag}: requested budget exceeded")
+                if metrics["peak_vram_bytes"] is not None:
+                    require(metrics["peak_vram_bytes"] <= budget * (1 << 30),
+                            f"{tag}: peak VRAM exceeded budget")
             wall = float((case / f"{tag}.seconds").read_text()) * 1000
             require(math.isfinite(wall) and wall > 0, "invalid wall time")
             samples.append({"mode": mode, "run": n, "phase": "cold" if not n else "repeat",
                             "wall_ms": wall,
                             "sha256": output, "quality": inspect(op, folder),
-                            "backend": trace.get("backend"), **metrics})
+                            "backend": actual, "budget_gib": budget, **metrics})
     summary = {}
     for mode in modes:
         cold, *repeats = [s["wall_ms"] for s in samples if s["mode"] == mode]
         summary[mode] = {"first_ms": cold,
                          "repeat_median_ms": statistics.median(repeats) if repeats else None}
     return {"samples": samples, "timing": summary}
+
+
+def check_limits(result, mode, limits):
+    """Compare only with independently approved limits for this machine and path."""
+    observed = dict(result["timing"][mode])
+    for field in ("peak_ram_bytes", "peak_vram_bytes", "uploaded_bytes", "readback_bytes"):
+        values = [s[field] for s in result["samples"] if s["mode"] == mode]
+        if field == "peak_vram_bytes" and all(s["backend"] == "cpu" for s in result["samples"]):
+            values = [v or 0 for v in values]
+        observed[field] = max(values)
+    for field, value in observed.items():
+        cap = limits.get(field)
+        require(type(cap) in (int, float) and math.isfinite(cap) and cap >= 0,
+                f"{mode}: invalid or missing {field} limit")
+        require(value is not None and value <= cap, f"{mode}: {field} {value} exceeds {cap}")
 
 
 def run_case(args, op, case):
@@ -172,6 +209,7 @@ def run_case(args, op, case):
     expected = read(golden) if args.release or golden.exists() else None
     if args.release:
         require(isinstance(expected, dict) and expected, "missing golden output hashes")
+        limits = read(source / "limits.json")[args.backend][args.mode]
     env = dict(os.environ, MAGE_CASE=str(case), MAGE_TRACE="1",
                MAGE_BACKEND=args.backend, MAGE_VRAM_GIB=str(args.vram_gib))
     if args.mode != "remote":
@@ -179,9 +217,18 @@ def run_case(args, op, case):
     else:
         env.pop("MAGE_PACKAGES", None)
     with (case / "bridge.log").open("w") as log:
-        subprocess.run(BRIDGE, cwd=ROOT, env=env, stdout=log, stderr=subprocess.STDOUT, check=True)
+        subprocess.run(REMOTE if args.mode == "remote" else BRIDGE, cwd=ROOT, env=env,
+                       stdout=log, stderr=subprocess.STDOUT, check=True)
     modes = ["local", "remote"] if args.mode == "both" else [args.mode]
-    return collect(case, op, modes, args.runs, args.strict_trace, expected, args.backend)
+    result = collect(case, op, modes, args.runs, args.strict_trace or args.release,
+                     expected, args.backend, args.vram_gib)
+    result["inputs"] = read(case / "inputs.json")
+    result["request_sha256"] = digest(source / "request.json")
+    if args.release:
+        result["limits"] = limits
+        write(case / "measurements.json", result)
+        check_limits(result, args.mode, limits)
+    return result
 
 
 def main(argv=None):
@@ -191,15 +238,17 @@ def main(argv=None):
     parser.add_argument("--packages", type=Path, default=os.getenv("MAGE_PACKAGES"))
     parser.add_argument("--mode", choices=["both", "local", "remote"], default="both")
     parser.add_argument("--operation", action="append", choices=sorted(OPS))
-    parser.add_argument("--backend", choices=["auto", "cpu", "vulkan", "rocm", "cuda"],
+    parser.add_argument("--backend", choices=["auto", "cpu", "vulkan", "cuda"],
                         default="auto")
     parser.add_argument("--vram-gib", type=int, default=16)
     parser.add_argument("--runs", type=int, default=4)
     parser.add_argument("--strict-trace", action="store_true")
     parser.add_argument("--release", action="store_true")
     args = parser.parse_args(argv)
-    if args.release and (args.operation or args.mode != "both" or args.runs < 4):
-        parser.error("release requires all operations, both paths and >=4 runs")
+    if args.release and (args.operation or args.runs < 4 or args.backend == "auto"):
+        parser.error("release requires all operations, explicit backend and >=4 runs")
+    if args.release and args.mode == "both":
+        parser.error("release requires separate offline local and clean remote-only runs")
     if args.runs < 1 or args.vram_gib < 0:
         parser.error("invalid run count or VRAM budget")
     if args.backend == "cpu":
@@ -213,6 +262,8 @@ def main(argv=None):
     args.out = args.out.resolve()
     args.out.mkdir(parents=True, exist_ok=False)
     report = {"backend": args.backend, "vram_gib": args.vram_gib, "mode": args.mode,
+              "machine": platform.machine(), "system": platform.system(), "kernel": platform.release(),
+              "pins_sha256": hashlib.sha256((ROOT / "deploy/packages.lock").read_bytes()).hexdigest(),
               "runs": args.runs, "release": args.release, "operations": {}, "errors": {}}
     for op in sorted(set(args.operation or OPS)):
         try:

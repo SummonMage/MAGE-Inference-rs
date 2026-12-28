@@ -15,7 +15,7 @@ fn installed_v1_uses_package_weights_budget_and_safe_prompt() {
     fs::create_dir_all(pkg.join("bin")).unwrap();
     fs::create_dir(pkg.join("weights")).unwrap();
     fs::write(pkg.join("weights/model_index.json"), "{}").unwrap();
-    fs::write(pkg.join("backend"), "rocm").unwrap();
+    fs::write(pkg.join("backend"), "auto").unwrap();
     fs::write(
         pkg.join("mage-package.json"),
         r#"{"version":1,"executable":"fixture","operations":{"ideogram.generate":{"args":[]}}}"#,
@@ -30,7 +30,7 @@ test "$1" = --weights
 test -f "$2/model_index.json"
 test "$3" = '--prompt=--output /unexpected'
 test "$5" = 18446744073709551615
-test "$ARCANA_VRAM_GIB:$ROCR_VISIBLE_DEVICES:$ARCANA_Q4_ROCM" = 6:7:1
+test "$ARCANA_VRAM_GIB:$MAGE_BACKEND:$ARCANA_GENERATOR_Q4" = 6:vulkan:0
 test "${12}" = --output
 printf result > "${13}"
 "#,
@@ -45,7 +45,6 @@ printf result > "${13}"
         width: 384,
         height: 384,
         steps: 4,
-        gpu_index: 7,
         gib: 10,
         lease: tempfile::tempfile().unwrap(),
     };

@@ -1,45 +1,34 @@
 //! Candle 0.10 inference primitives. Keep a cache per checkpoint and drop it
-//! at stage boundaries. CPU dispatch has no ROCm runtime dependency.
+//! at stage boundaries. CPU dispatch has no GPU runtime dependency.
 use candle_core_010::{
     DType, Module, Result, Tensor,
     quantized::{GgmlDType, QMatMul, QTensor},
 };
 
-#[cfg(not(feature = "rocm"))]
+#[cfg(not(feature = "vulkan"))]
 #[path = "cpu.rs"]
 pub mod gemm;
-#[cfg(feature = "rocm")]
-#[path = "rocm.rs"]
+#[cfg(feature = "vulkan")]
+#[path = "vulkan.rs"]
 pub mod gemm;
 
 mod ops;
 pub use ops::{Projections, attention, embedding, linear, vae_conv};
 
-/// Call before loading any weights to reuse large host staging buffers on glibc.
+/// Validate the worker backend before loading weights.
 pub fn init_worker() -> Result<()> {
     device()?;
-    #[cfg(all(feature = "rocm", target_os = "linux", target_env = "gnu"))]
-    if gemm::projection_budget()? > 0 {
-        for (name, key, value) in [
-            ("MALLOC_MMAP_THRESHOLD_", libc::M_MMAP_THRESHOLD, 128 << 20),
-            ("MALLOC_TRIM_THRESHOLD_", libc::M_TRIM_THRESHOLD, 256 << 20),
-            ("MALLOC_ARENA_MAX", libc::M_ARENA_MAX, 4),
-        ] {
-            if std::env::var_os(name).is_none() {
-                // SAFETY: glibc integer tunables set before worker threads start.
-                unsafe { libc::mallopt(key, value) };
-            }
-        }
-    }
+    #[cfg(feature = "vulkan")]
+    gemm::gpu()?;
     Ok(())
 }
 
-/// Candle tensors stay on the host; the shared ROCm bridge stages operations.
+/// Candle tensors stay on the host; MAGE stages operations on Vulkan.
 pub fn device() -> Result<candle_core_010::Device> {
     let session = crate::runtime::Session::current().map_err(candle_core_010::Error::Msg)?;
     match session.backend() {
         "cpu" | "auto" => Ok(candle_core_010::Device::Cpu),
-        "rocm" if cfg!(feature = "rocm") => Ok(candle_core_010::Device::Cpu),
+        "vulkan" if cfg!(feature = "vulkan") => Ok(candle_core_010::Device::Cpu),
         backend => Err(candle_core_010::Error::Msg(format!(
             "Candle 0.10 worker does not support backend {backend}"
         ))),
@@ -51,7 +40,7 @@ pub fn enabled() -> bool {
     std::env::var_os("ARCANA_GENERATOR_Q4").as_deref() == Some("1".as_ref())
 }
 
-/// Dense or packed CPU projection. Small or unaligned layers retain their
+/// Dense or packed projection. Small or unaligned layers retain their
 /// original representation; biases are applied at the original dtype.
 #[derive(Clone, Debug)]
 pub struct Linear {
@@ -90,6 +79,10 @@ impl Linear {
 
 impl Module for Linear {
     fn forward(&self, x: &Tensor) -> Result<Tensor> {
+        #[cfg(feature = "vulkan")]
+        if let Some(gpu) = gemm::gpu()? {
+            return gemm::project(&gpu, x, &self.op, self.bias.as_ref(), self.dtype);
+        }
         let mut dims = x.dims().to_vec();
         let width = dims
             .last_mut()

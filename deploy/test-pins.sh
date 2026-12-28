@@ -26,6 +26,7 @@ while read -r exe repo manifest; do
     if [[ $exe == minilm ]]; then
         mkdir "$repo/src"
         printf '[package]\nname="minilm"\nversion="1.0.0"\nedition="2021"\n' > "$repo/Cargo.toml"
+        printf '[features]\nvulkan=[]\n' >> "$repo/Cargo.toml"
         echo 'fn main(){ print!("{}", include_str!("../../MAGE-Inference-rs/value")); }' > "$repo/src/main.rs"
         cargo generate-lockfile --offline --manifest-path "$repo/Cargo.toml"
     fi
@@ -40,6 +41,15 @@ echo dirty > MAGE-Inference-rs/value
 echo broken > MiniLM-rs/src/main.rs
 echo broken > MiniLM-rs/mage-package.json
 install_fixture() { deploy/install-packages.sh --sources "$tmp" "$@"; }
+for backend in auto vulkan; do
+    MAGE_BACKEND=$backend install_fixture --studio-cache --dry-run minilm ideogram trellis-mesh >plan
+    grep -q -- '--bin minilm --features vulkan' plan
+    grep -q -- '--bin ideogram --features vulkan' plan
+    grep -q -- '--bin trellis-mesh ->' plan
+done
+install_fixture --studio-cache --dry-run minilm ideogram >plan
+grep -q -- '--bin minilm ->' plan
+grep -q -- '--bin ideogram ->' plan
 sed '/^minilm /s/ [a-f0-9]\{64\} / 0000000000000000000000000000000000000000000000000000000000000000 /' \
     deploy/packages.lock > bad.lock
 reject install_fixture --studio-cache --pins bad.lock minilm

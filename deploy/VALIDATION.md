@@ -10,13 +10,26 @@ smoke test. The default runs both local and authenticated loopback execution.
 For a separate daemon set `MAGE_MATRIX_URL` and `MAGE_MATRIX_TOKEN`. With
 `--mode remote`, the client needs neither a package root nor local weights.
 
-`--release` requires all operations, both modes, at least four runs and a
-`golden.json` per fixture matching the independent reference output file manifest.
+Run `--release --mode local` offline and `--release --mode remote` on a separate
+client with no installed workers. Supply an explicit `--backend` and the actual
+`--vram-gib` ceiling for each run. Remote mode builds only the client with its
+local feature disabled. A loopback smoke test is not release evidence.
+
+Each release run requires all operations, at least four runs and a `golden.json`
+per fixture mapping output filenames (including `stdout`) to independently
+verified SHA-256 hashes. Store approved baseline ceilings in `limits.json`, keyed
+by backend then mode. Each entry must specify `first_ms`, `repeat_median_ms`,
+`peak_ram_bytes`, `peak_vram_bytes`, `uploaded_bytes` and `readback_bytes`.
+Keep these independent of the candidate being measured. A failed limit leaves
+the per-operation `measurements.json` in the private report directory.
 Reports include first-run and repeat medians, asset checks and available telemetry.
 Keep fixture and output directories private. Set `MAGE_TRACE=1` on the daemon
-to collect remote counters. `--strict-trace` fails if counters are unavailable;
+to collect remote counters. `--strict-trace` (mandatory for release) rejects
+missing counters, unexpected CPU fallbacks and over-budget runs. CPU-only
+workers need not have a DRM sample. For GPU workers a missing sample fails:
 Linux DRM sampling cannot attribute VRAM for every driver or short-lived job.
-The manual CI workflow needs an offline runner with the sibling repositories,
+The manual CI workflow needs a separate `mage-inference-client` runner with
+the fixture set and authenticated endpoint, and an offline runner with the sibling repositories,
 Rust toolchains and model fixtures already installed. It never provisions a server.
 
 Run `cargo test --workspace --features candle09` for the shared runtime and daemon.
@@ -43,10 +56,10 @@ instructions below are for the [Ideogram pilot](../IDEOGRAM_V1.md).
   local host and authenticated daemon. This tests wiring, not model output.
   Two-machine GPU parity and viewport benchmarks remain unverified.
 
-## Standalone Ideogram v1 validation
+## Historical standalone Ideogram v1 validation (not Vulkan evidence)
 
 The real worker was run under an ordinary user on one Linux AMD GPU (PCI `1002:744c`,
-19.98 GiB visible VRAM), using ROCm and the existing debug build of `ideogram` from
+19.98 GiB visible VRAM), using the retired GPU backend and a debug build of `ideogram` from
 `811e26ccc687ea60e1ff7a3c958f03e9438253bd`. The server ran independently of Studio.
 The direct and HTTP runs used the same local `Ideogram-4.6-dev` snapshot
 (`3293483fef40536b15b2edbb9696ecb870432493`), Q4 path, 14 GiB worker budget, prompt
@@ -72,8 +85,7 @@ Both HTTP PNGs were byte-identical to the directly generated PNGs. Studio's head
 project-reopen test replayed each original submission without a saved job ID and verified
 that the matching PNG was published to the project gallery. With the service stopped,
 Studio's existing local worker test also published a real 248,993-byte PNG using the same
-pinned binary (with its test invocation set to Draft and ROCm). The final
-`/tmp/mage-local-rocm.XOdE6m/local.log` records
+pinned binary with the Draft preset. The final local log records
 `windowed::generation_ports::tests::installed_media_workers ... ok` and the test summary
 `1 passed; 0 failed`.
 

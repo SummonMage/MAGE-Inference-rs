@@ -6,7 +6,7 @@ After=network.target
 Type=simple
 User=mage-inference
 Group=mage-inference
-# Adapt these groups to /dev/kfd and the selected render node on this host.
+# Adapt these groups to the selected Vulkan render node on this host.
 SupplementaryGroups=render video
 UMask=0077
 StateDirectory=mage-inference

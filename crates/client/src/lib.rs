@@ -1,7 +1,18 @@
 //! Async CPU-only client. Persist a [`Submission`] before calling `submit`;
 //! reuse it unchanged after an ambiguous response.
 
+#[cfg(feature = "local")]
 pub use mage_inference::runtime::{Files, Host, Job};
+#[cfg(not(feature = "local"))]
+pub type Files = std::collections::BTreeMap<String, Vec<u8>>;
+#[cfg(not(feature = "local"))]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Job {
+    pub operation: String,
+    pub params: serde_json::Value,
+    pub inputs: Files,
+}
 pub use mage_inference_protocol::Job as ImageJob;
 pub use mage_inference_protocol::*;
 pub mod v2;

@@ -16,7 +16,8 @@ on the client: keep `arcana` and `MAGE-Inference-rs` as sibling checkouts when b
 
 ## Provision a Linux host
 
-1. Build the `ideogram` CLI from the exact commit in `server.toml` (for ROCm, with `--features rocm`).
+1. Pin a Vulkan-capable `ideogram` revision in `server.toml` and the server's `WORKER_REVISION`.
+   Build that CLI with `--features vulkan` for `auto` or `vulkan`; omit the flag for `cpu`.
    Install that executable and a complete local Diffusers snapshot at the configured paths. Pin the
    weights to the snapshot revision recorded in `weights_identity` (or record a different exact local
    checkpoint identity when intentionally changing weights). Values are operator attestations: v1
@@ -24,7 +25,7 @@ on the client: keep `arcana` and `MAGE-Inference-rs` as sibling checkouts when b
 2. Create an unprivileged system account `mage-inference` with read access to the executable and
    weights and device access to the selected GPU. Install the binary, configuration and unit at
    their example paths. Edit the GPU mapping and token list; make the configuration private. On Nix
-   or a host with a nonstandard ROCm/Vulkan install, install the corresponding runtime driver and
+   or a host with a nonstandard Vulkan install, install the corresponding runtime driver and
    configure its library/ICD paths in the service environment.
 3. Use a dedicated GPU or account for competing workloads. The configured sysfs path must refer
    to the same device selected for the worker. For Vulkan expose only the intended GPU and use

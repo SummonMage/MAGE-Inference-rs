@@ -64,6 +64,7 @@ impl Vulkan {
         allow_software: bool,
         enable_matrix: bool,
     ) -> io::Result<Self> {
+        crate::runtime::Session::check_vulkan()?;
         let adapters = adapters();
         let adapter = index
             .map(|i| adapters.get(i))
@@ -222,6 +223,17 @@ impl Vulkan {
     ) -> io::Result<Vec<f32>> {
         self.attention
             .run(&self.device, &self.queue, shape, q, k, v)
+    }
+
+    pub fn attention_causal(
+        &self,
+        shape: AttentionShape,
+        q: &[f32],
+        k: &[f32],
+        v: &[f32],
+    ) -> io::Result<Vec<f32>> {
+        self.attention
+            .run_causal(&self.device, &self.queue, shape, q, k, v)
     }
 
     /// Input and output are batch-major. Weights are uploaded packed and never

@@ -7,18 +7,10 @@ use std::collections::{HashMap, hash_map::Entry};
 #[derive(Default)]
 pub struct Projections {
     packed: HashMap<String, Linear>,
-    dense: gemm::DenseCache,
 }
 
 impl Projections {
-    pub fn next_block(&mut self, next: Option<VarBuilder<'static>>, names: &[&str]) {
-        self.dense.next_block(next, names);
-    }
-
     pub fn linear(&mut self, vb: VarBuilder, x: &Tensor, bias: bool) -> Result<Tensor> {
-        if let Some(y) = self.dense.linear(&vb, x, bias)? {
-            return Ok(y);
-        }
         if !enabled() {
             return projection(vb, bias)?.forward(x);
         }
@@ -88,6 +80,12 @@ pub fn attention(q: Tensor, k: Tensor, v: Tensor, causal: bool) -> Result<Tensor
     if let Some(y) = gemm::attention(&q, &k, &v, causal)? {
         return Ok(y);
     }
+    cpu_attention(q, k, v, causal)
+}
+
+pub(super) fn cpu_attention(q: Tensor, k: Tensor, v: Tensor, causal: bool) -> Result<Tensor> {
+    let (n, heads, d) = q.dims3()?;
+    let kv = k.dim(1)?;
     let expand = |x: Tensor| -> Result<Tensor> {
         let x = x.transpose(0, 1)?;
         if kv == heads {

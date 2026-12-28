@@ -144,7 +144,7 @@ done
 [ "$width" = "$height" ]
 [ "$width:$steps" = 384:4 ] || [ "$width:$steps" = 512:12 ]
 [ "$seed" = 18446744073709551615 ]
-[ "$HF_HUB_OFFLINE:$ARCANA_VRAM_GIB:$ROCR_VISIBLE_DEVICES" = 1:11:7 ]
+[ "$HF_HUB_OFFLINE:$ARCANA_VRAM_GIB:$MAGE_BACKEND:$ARCANA_GENERATOR_Q4" = 1:11:vulkan:0 ]
 printf '%s\n' "$mode" >> "$weights/executions"
 echo "ARCANA_PROGRESS|Denoise 1/$steps|1|4" >&2
 case "$mode" in
@@ -152,7 +152,7 @@ case "$mode" in
     slow*) sleep 60 ;;
     bad) printf 'not png' > "$out"; exit 0 ;;
     missing) exit 0 ;;
-    oom) echo 'hipErrorOutOfMemory' >&2; exit 7 ;;
+    oom) echo 'VK_ERROR_OUT_OF_DEVICE_MEMORY' >&2; exit 7 ;;
 esac
 cp "$weights/$width" "$out"
 "#,
@@ -181,8 +181,8 @@ cp "$weights/$width" "$out"
                 weights: self.weights.clone(),
                 worker_revision: WORKER_REVISION.into(),
                 weights_identity: "synthetic-fixture".into(),
-                gpu_index: 7,
-                backend: Backend::Rocm,
+                gpu_index: 0,
+                backend: Backend::Auto,
                 vram_cap_gib: 14,
                 vram_reserve_gib: 2,
                 fallback_budget_gib: None,
@@ -409,8 +409,8 @@ executable = "{}"
 weights = "{}"
 worker_revision = "{WORKER_REVISION}"
 weights_identity = "test"
-backend = "rocm"
-gpu_index = 7
+backend = "vulkan"
+gpu_index = 0
 vram_cap_gib = 14
 vram_reserve_gib = 2
 drm_device = "{}"
@@ -568,7 +568,6 @@ async fn durable_operations_replay_ranges_ownership_and_quota() {
     ));
     fs::write(&config, text).unwrap();
     let mut child = start_operations(&f, &config, &url).await;
-    let http = reqwest::Client::new();
     // Exercise the client upload path, including a lost submission response.
     let api = mage_inference_client::Client::new(&url, A).unwrap();
     let big = mage_inference_client::Job {
@@ -609,6 +608,8 @@ async fn durable_operations_replay_ranges_ownership_and_quota() {
     };
     let bytes = frame(key, "copy");
     let digest = format!("{:x}", Sha256::digest(&bytes));
+    // This test kills and rebinds the daemon twice at the same URL.
+    let http = reqwest::Client::builder().pool_max_idle_per_host(0).build().unwrap();
     let upload = format!("{url}/v2/uploads/{key}");
     let auth =
         |r: reqwest::RequestBuilder, token: &str| r.bearer_auth(token).header(VERSION_HEADER, "2");

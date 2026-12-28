@@ -1,5 +1,5 @@
 struct Params {
-    query_tokens: u32,
+    causal: u32,
     key_tokens: u32,
     channels: u32,
     scale: f32,
@@ -12,7 +12,7 @@ struct Params {
 @group(0) @binding(4) var<uniform> params: Params;
 
 const LANES: u32 = 64u;
-const MAX_CHANNELS: u32 = 256u;
+const MAX_CHANNELS: u32 = 1024u;
 const CHANNELS_PER_LANE: u32 = MAX_CHANNELS / LANES;
 
 var<workgroup> query: array<f32, MAX_CHANNELS>;
@@ -24,18 +24,20 @@ var<workgroup> previous_weight: f32;
 // Each workgroup owns one output row. Lanes compute one dot product per key
 // in a block, then switch to accumulating disjoint output channels.
 @compute @workgroup_size(LANES)
-fn attention(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocation_index) lane: u32) {
+fn attention(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocation_index) lane: u32,
+             @builtin(num_workgroups) groups: vec3<u32>) {
     let d = params.channels;
-    let query_base = (group.y * params.query_tokens + group.x) * d;
+    let query_base = (group.y * groups.x + group.x) * d;
     let key_base = group.y * params.key_tokens * d;
+    let visible = select(params.key_tokens, min(params.key_tokens, group.x + 1u), params.causal != 0u);
     for (var c = lane; c < d; c += LANES) {
         query[c] = queries[query_base + c];
     }
     workgroupBarrier();
 
     var acc: array<f32, CHANNELS_PER_LANE>;
-    for (var block = 0u; block < params.key_tokens; block += LANES) {
-        let count = min(LANES, params.key_tokens - block);
+    for (var block = 0u; block < visible; block += LANES) {
+        let count = min(LANES, visible - block);
         if lane < count {
             var dot_product = 0.0;
             let base = key_base + (block + lane) * d;

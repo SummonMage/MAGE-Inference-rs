@@ -22,11 +22,22 @@ jobs:
           python3 -B -m unittest discover -s deploy -p 'test_*.py'
       - name: Runtime and authenticated dispatch
         run: |
+          cargo test --offline --locked -p mage-inference-client --no-default-features
           cargo test --offline --locked --workspace --features candle,candle09,onnx,vulkan
           cargo test --offline --locked -p mage-inference-server --test catalogue sibling_catalogue_local_and_authenticated_v2 -- --ignored --exact | tee "$RUNNER_TEMP/catalogue.log"
           grep -q 'test result: ok. 1 passed; 0 failed' "$RUNNER_TEMP/catalogue.log"
-      - name: Checkpoint acceptance
+      - name: Offline checkpoint acceptance
         if: inputs.release
         run: |
           python3 -B deploy/matrix.py --fixtures "$MAGE_FIXTURES" --packages "$MAGE_PACKAGES" \
-            --backend "$MAGE_TEST_BACKEND" --release --out "$RUNNER_TEMP/acceptance-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+            --backend "$MAGE_TEST_BACKEND" --mode local --release --out "$RUNNER_TEMP/local-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+  remote:
+    if: inputs.release
+    runs-on: [self-hosted, linux, mage-inference-client]
+    timeout-minutes: 1440
+    steps:
+      - uses: actions/checkout@v4
+      - name: Remote-only checkpoint acceptance
+        run: |
+          python3 -B deploy/matrix.py --fixtures "$MAGE_FIXTURES" --mode remote \
+            --backend "$MAGE_TEST_BACKEND" --release --out "$RUNNER_TEMP/remote-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"

@@ -31,20 +31,19 @@ cargo build --release --locked -p mage-inference-server
 ```
 
 The binary is `target/release/mage-inference-server` with the default Cargo target directory.
-Build the worker separately. For the validated GPU setup, use a ROCm-capable AMD GPU and a
-working ROCm build and runtime environment. In an Ideogram-rs checkout at the revision pinned
-in [deploy/server.toml](deploy/server.toml):
+Build the worker separately. For `auto` or `vulkan`, install a Vulkan driver and pin a
+Vulkan-capable Ideogram-rs revision in [deploy/server.toml](deploy/server.toml) and
+the server's `WORKER_REVISION` before building both binaries:
 
 ```sh
 git rev-parse HEAD  # Must match worker_revision in deploy/server.toml.
-cargo build --release --locked --features rocm --bin ideogram
+cargo build --release --locked --offline --features vulkan --bin ideogram
 ```
 
 Install the worker binary and a complete local Diffusers snapshot for the checkpoint listed in
 `weights_identity`. The service does not build the CLI, fetch weights, or verify the binary and
-checkpoint against their declared revisions. The operator must pin both. The ROCm recipe is
-the validated Ideogram GPU path; Vulkan projection tests in the engine are not evidence of
-Ideogram worker support on another GPU.
+checkpoint against their declared revisions. The operator must pin both. For explicit CPU
+execution, omit `--features vulkan` and set `backend = "cpu"`.
 
 Copy [deploy/server.toml](deploy/server.toml) outside the checkout, restrict it to mode `0600`,
 and configure it as follows:

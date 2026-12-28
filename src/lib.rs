@@ -7,6 +7,9 @@ pub mod attention;
 pub mod candle;
 #[cfg(feature = "candle09")]
 pub mod candle09;
+#[cfg(feature = "vulkan")]
+#[path = "candle09/dispatch.rs"]
+pub mod dispatch;
 pub mod gguf;
 #[cfg(feature = "candle")]
 pub mod gemm;

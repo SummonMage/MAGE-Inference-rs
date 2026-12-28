@@ -10,7 +10,7 @@ use std::sync::{Arc, OnceLock};
 
 mod compute;
 #[cfg(feature = "vulkan")]
-pub mod dispatch;
+pub use crate::dispatch;
 pub mod geometry;
 pub use compute::{attention, device, device_for, matmul};
 
@@ -81,6 +81,45 @@ impl Linear {
     pub fn bias(&self) -> Option<&Tensor> {
         self.bias.as_ref()
     }
+
+    #[cfg(feature = "vulkan")]
+    fn vulkan(&self, x: &Tensor) -> Result<Tensor> {
+        use candle_core::{Error, Storage};
+        let gpu = dispatch::Vulkan::shared().map_err(Error::wrap)?;
+        let mut dims = x.dims().to_vec();
+        let width = dims
+            .last_mut()
+            .ok_or_else(|| Error::Msg("scalar input".into()))?;
+        let input = x.flatten_all()?.to_dtype(DType::F32)?.to_vec1::<f32>()?;
+        let values = if let Some(QMatMul::QTensor(w)) = &self.packed {
+            let (cols, inner) = w.shape().dims2()?;
+            if *width != inner {
+                candle_core::bail!("invalid Q4 projection width")
+            }
+            *width = cols;
+            gpu.project_q4(&input, &w.data()?, inner, cols)
+        } else {
+            let w = self.weight();
+            let (cols, inner) = w.dims2()?;
+            if *width != inner || w.dtype() != x.dtype() {
+                candle_core::bail!("invalid dense projection width or dtype")
+            }
+            *width = cols;
+            let w = w.contiguous()?.to_dtype(DType::F32)?;
+            let (storage, layout) = w.storage_and_layout();
+            let Storage::Cpu(data) = &*storage else {
+                candle_core::bail!("expected CPU projection weights")
+            };
+            let (start, end) = layout.contiguous_offsets().unwrap();
+            gpu.project(&input, &data.as_slice::<f32>()?[start..end], inner)
+        }
+        .map_err(Error::wrap)?;
+        let y = Tensor::from_vec(values, dims, x.device())?.to_dtype(x.dtype())?;
+        match self.bias() {
+            Some(b) => y.broadcast_add(b),
+            None => Ok(y),
+        }
+    }
 }
 
 impl From<Dense> for Linear {
@@ -92,6 +131,17 @@ impl From<Dense> for Linear {
 impl Module for Linear {
     fn forward(&self, x: &Tensor) -> Result<Tensor> {
         let _workspace = compute::projection(x, self)?;
+        if x.device().is_cpu() {
+            let backend = compute::backend()?;
+            #[cfg(feature = "vulkan")]
+            if backend == "vulkan" {
+                return self.vulkan(x);
+            }
+            #[cfg(not(feature = "vulkan"))]
+            if backend == "vulkan" {
+                candle_core::bail!("Vulkan support is not compiled in")
+            }
+        }
         let Some(op) = self.packed.as_ref() else {
             return Dense::new(self.weight().clone(), self.bias.clone()).forward(x);
         };
@@ -135,6 +185,25 @@ pub fn linear_b(i: usize, o: usize, bias: bool, vb: VarBuilder) -> Result<Linear
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn dense_preserves_batches_and_bias_on_partial_tiles() -> Result<()> {
+        let dev = device()?;
+        let x = Tensor::arange(0f32, 2100., &dev)?.reshape((2, 35, 30))?;
+        let w = Tensor::arange(0f32, 2010., &dev)?.reshape((30, 67))?.t()?;
+        let bias = Tensor::arange(0f32, 67., &dev)?;
+        let x = (x / 256.)?;
+        let w = (w / 128.)?;
+        let expected = x.reshape((70, 30))?.matmul(&w.t()?)?.broadcast_add(&bias)?;
+        let actual = Linear::build(w, Some(bias), false).forward(&x)?;
+        assert_eq!(actual.dims(), &[2, 35, 67]);
+        let err = (actual.reshape((70, 67))? - expected)?
+            .abs()?
+            .max_all()?
+            .to_scalar::<f32>()?;
+        assert!(err < 0.001, "projection error: {err}");
+        Ok(())
+    }
+
     #[test]
     fn packed_preserves_shape_and_bias() -> Result<()> {
         let cpu = &candle_core::Device::Cpu;

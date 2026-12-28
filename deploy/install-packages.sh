@@ -43,7 +43,7 @@ if [[ $mode == install ]]; then
 else
     [[ -z $weights && $dry_run == false ]] || die "unexpected installation flags"
 fi
-case $backend in auto|cpu|rocm|vulkan) ;; *) die "invalid MAGE_BACKEND: $backend" ;; esac
+case $backend in auto|cpu|vulkan) ;; *) die "invalid MAGE_BACKEND: $backend" ;; esac
 sources=$(realpath -ms -- "$sources")
 packages=$(realpath -ms -- "$packages")
 
@@ -212,12 +212,11 @@ for exe in "${requested[@]}"; do
         model=$(realpath -ms -- "${!key:-$model}")
     fi
     feature=
-    if [[ $exe == ideogram && ( $backend == rocm ||
-            ( $backend == auto && -r /dev/kfd && -w /dev/kfd ) ) ]]; then
-        feature=rocm
-    elif [[ $backend == auto || $backend == vulkan ]]; then
+    if [[ $backend == auto || $backend == vulkan ]]; then
+        # Require updated pins rather than silently building CPU-only workers.
         case $exe in
-            triposg-mesh|partcrafter|direct3d-s2|direct3d-refine|direct3d-v3-texture) feature=vulkan ;;
+            trellis-mesh|trellis-texture|hunyuan3d) ;; # No Cargo feature needed.
+            *) feature=vulkan ;;
         esac
     fi
     build=(cargo build --release --locked --offline --bin "$exe")
@@ -230,16 +229,6 @@ for exe in "${requested[@]}"; do
     target=$scratch/target-$repo
     (
         cd "$src"
-        if [[ $feature == rocm ]]; then
-            for lib in amdhip64 rocblas; do
-                for dir in "${ROCM_PATH:-/opt/rocm}/lib" /usr/lib /nix/store/*/lib; do
-                    if [[ -f "$dir/lib$lib.so" ]]; then
-                        export RUSTFLAGS="${RUSTFLAGS:-} -Lnative=$dir -Clink-arg=-Wl,-rpath,$dir"
-                        break
-                    fi
-                done
-            done
-        fi
         "${build[@]}" --target-dir "$target"
     )
     stage=$(mktemp -d "$packages/.stage.XXXXXXXX")

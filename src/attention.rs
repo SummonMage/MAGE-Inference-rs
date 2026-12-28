@@ -1,18 +1,18 @@
-//! Unmasked scaled dot-product attention over packed F32 tensors.
+//! Scaled dot-product attention over packed F32 tensors with optional causal masking.
 
 use std::{borrow::Cow, io, mem::size_of, sync::mpsc};
 
 use wgpu::util::DeviceExt;
 
 const LANES: u32 = 64;
-const MAX_CHANNELS: usize = 256;
+const MAX_CHANNELS: usize = 1024;
 const MAX_AXIS: usize = 65_535;
 // The shader caches one query row, one block of scores, and three scalars.
 const WORKGROUP_BYTES: u32 = (MAX_CHANNELS as u32 + LANES + 3) * size_of::<f32>() as u32;
 
 /// All tensors are contiguous in `[head, token, channel]` order. K and V have
-/// the same shape; output has the shape of Q. No mask or causal rule is applied.
-/// Counts of heads and tokens are limited to 65,535, and channels to 256.
+/// the same shape; output has the shape of Q.
+/// Counts of heads and tokens are limited to 65,535, and channels to 1,024.
 /// Device limits may further constrain the GPU path.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct AttentionShape {
@@ -106,10 +106,36 @@ impl Attention {
         Ok(Self { pipeline })
     }
 
-    /// Runs on the device that created this pipeline and its associated queue.
+    /// Runs unmasked attention on the device that created this pipeline and its associated queue.
     /// Inputs and F32 dot-product intermediates must be finite. The result is
     /// copied to one readback buffer and then directly into the returned vector.
     pub fn run(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        shape: AttentionShape,
+        q: &[f32],
+        k: &[f32],
+        v: &[f32],
+    ) -> io::Result<Vec<f32>> {
+        self.dispatch::<false>(device, queue, shape, q, k, v)
+    }
+
+    /// Like [`Self::run`], but query `i` only attends to keys `0..=i` in its
+    /// head, aligning the first query with the first key even for unequal lengths.
+    pub fn run_causal(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        shape: AttentionShape,
+        q: &[f32],
+        k: &[f32],
+        v: &[f32],
+    ) -> io::Result<Vec<f32>> {
+        self.dispatch::<true>(device, queue, shape, q, k, v)
+    }
+
+    fn dispatch<const CAUSAL: bool>(
         &self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
@@ -139,7 +165,8 @@ impl Attention {
             }
         }
 
-        let uploaded = bytes(q.len()) + bytes(k.len()) + bytes(v.len()) + size_of::<[u32; 4]>() as u64;
+        let uploaded =
+            bytes(q.len()) + bytes(k.len()) + bytes(v.len()) + size_of::<[u32; 4]>() as u64;
         let _lease = crate::runtime::Session::scratch(uploaded + 2 * bytes(q.len()))?;
         let oom = device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
         let validation = device.push_error_scope(wgpu::ErrorFilter::Validation);
@@ -155,7 +182,7 @@ impl Attention {
         let k = input("attention K", bytemuck::cast_slice(k), storage);
         let v = input("attention V", bytemuck::cast_slice(v), storage);
         let params = [
-            shape.query_tokens as u32,
+            u32::from(CAUSAL),
             shape.key_tokens as u32,
             shape.channels as u32,
             (1.0 / (shape.channels as f32).sqrt()).to_bits(),
@@ -381,7 +408,15 @@ mod tests {
             pollster::block_on(adapter.request_device(&Default::default())).unwrap();
         let attention = Attention::new(&device).unwrap();
 
-        for (heads, queries, keys, channels) in [(1, 1, 1, 1), (2, 3, 64, 65), (3, 5, 137, 256)] {
+        for (heads, queries, keys, channels) in [
+            (1, 1, 1, 1),
+            (2, 3, 64, 65),
+            (3, 5, 137, 256),
+            (2, 67, 65, 7),
+            (2, 3, 65, 257),
+            (1, 67, 65, 512),
+            (2, 5, 71, 1024),
+        ] {
             let shape = AttentionShape {
                 heads,
                 query_tokens: queries,
@@ -397,6 +432,24 @@ mod tests {
             let expected = reference(shape, &q, &k, &v).unwrap();
             let actual = attention.run(&device, &queue, shape, &q, &k, &v).unwrap();
             assert_close(&actual, &expected, 2e-5);
+
+            // Compare each causal row against unmasked attention on its prefix.
+            let actual = attention
+                .run_causal(&device, &queue, shape, &q, &k, &v)
+                .unwrap();
+            for (i, row) in actual.chunks_exact(channels).enumerate() {
+                let prefix = AttentionShape {
+                    heads: 1,
+                    query_tokens: 1,
+                    key_tokens: keys.min(i % queries + 1),
+                    channels,
+                };
+                let start = i / queries * keys * channels;
+                let end = start + prefix.key_tokens * channels;
+                let query = &q[i * channels..(i + 1) * channels];
+                let expected = reference(prefix, query, &k[start..end], &v[start..end]).unwrap();
+                assert_close(row, &expected, 2e-5);
+            }
         }
 
         // A new maximum in the last partial block rescales the previous rows.
