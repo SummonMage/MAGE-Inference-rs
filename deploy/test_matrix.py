@@ -52,7 +52,7 @@ class MatrixTests(unittest.TestCase):
             return m.main(self.args + list(args))
 
     def test_all_required_even_if_fixtures_missing(self):
-        self.assertEqual(len(m.OPS), 21)
+        self.assertEqual(len(m.OPS), 20)
         self.assertEqual(self.execute(*self.local), 1)
         report = m.read(self.out / 'report.json')
         self.assertEqual(set(report['errors']), m.OPS - {'minilm.embed'})
@@ -119,15 +119,6 @@ class MatrixTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'repeat_median_ms'):
             m.check_limits(result, 'local', limits | {'repeat_median_ms': 1})
 
-    def test_hunyuan_worker_output(self):
-        data = {"positions": [[0, 0, 0], [0, 1, 0], [1, 0, 0]], "indices": [0, 1, 2]}
-        m.write(self.root / "result.json", data)
-        self.assertEqual(m.inspect("hunyuan3d.mesh", self.root)["faces"], 1)
-        for indices in [[0, 1], [0, 1, 3]]:
-            m.write(self.root / "result.json", data | {"indices": indices})
-            with self.assertRaises(ValueError):
-                m.inspect("hunyuan3d.mesh", self.root)
-
     def test_artifact_shapes(self):
         path = self.root / 'result.glb'
         doc = {'meshes': [{'primitives': [{'attributes': {'POSITION': 0}}]}],
@@ -138,14 +129,13 @@ class MatrixTests(unittest.TestCase):
         path.write_bytes(struct.pack('<4sIII4s', b'glTF', 2, len(data) + 64, len(data), b'JSON')
                          + data + struct.pack('<I4s9f', 36, b'BIN\0', 0, 0, 0, 1, 0, 0, 0, 1, 0))
         for op in m.OPS:
-            if op.endswith(('.mesh', '.texture', '.refine', '.bake')) and op != 'hunyuan3d.mesh':
+            if op.endswith(('.mesh', '.texture', '.refine', '.bake')):
                 self.assertEqual(m.inspect(op, self.root)['parts'][0]['faces'], 1)
         path.write_bytes(path.read_bytes()[:-1])
         with self.assertRaises(ValueError):
             m.glb(path)
-        m.write(self.root / 'result.json', {'vertices': [[0, 0, 0]], 'faces': [[0, 1, 2]]})
         with self.assertRaisesRegex(ValueError, 'face'):
-            m.inspect('hunyuan3d.mesh', self.root)
+            m.mesh([[0, 0, 0]], [[0, 1, 2]])
         m.write(self.root / 'stdout', {'accepted': True, 'score': 70, 'reason': 'fine'})
         self.assertEqual(m.inspect('qwen3-vl.review', self.root)['score'], 70)
         (self.root / 'embeddings.json').write_text('[[NaN]]')

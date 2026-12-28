@@ -58,7 +58,7 @@ Unverified entries stay open. A missing package must be reported, not omitted fr
 | Geometry | `triposr`, `triposf`, `partcrafter`, `direct3d-s2`, TRELLIS.2 mesh, TripoSG |
 | Texture | `trellis-texture`, `direct3d-v3-texture`, `triposr` bake as a separate operation |
 | Review | `qwen3-vl`, including structured results and any automatic review calls |
-| Other inference | Hunyuan3D authoring, U2NetP background removal and embedded model stages |
+| Other inference | U2NetP background removal and embedded model stages |
 
 Reconcile against `arcana/apps/studio/generators.lock`, Studio's `Port` variants, in-process
 calls, authoring tools and inference providers. Inventory chat, evaluation and auxiliary

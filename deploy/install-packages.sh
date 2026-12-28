@@ -73,7 +73,6 @@ qwen3-vl Qwen3-VL-rs
 trellis-mesh TRELLIS.2-rs mage-mesh.json
 triposg-mesh TripoSG-rs mage-mesh.json
 direct3d-refine Direct3D-V3-rs mage-mesh.json
-hunyuan3d Hunyuan3D-rs
 WORKERS
 digest() { sha256sum | cut -d' ' -f1; }
 check_manifest() {
@@ -200,7 +199,6 @@ for exe in "${requested[@]}"; do
             trellis-mesh) model=${ARCANA_TRELLIS_MODELS:-$weights/trellis2-gguf-q4} ;;
             triposg-mesh) model=$weights/triposg-2c1c516 ;;
             direct3d-refine) model=${ARCANA_DIRECT3D_DIR:-$weights/direct3d-v3-1.1-int8-512} ;;
-            hunyuan3d) model=${ARCANA_HUNYUAN_MODEL_DIR:-$weights/hunyuan3d-2mini-turbo-onnx} ;;
             trellis-texture)
                 [[ ! -f $weights/trellis2-gguf-q4/tex_flow_512.gguf ]] || model=$weights/trellis2-gguf-q4
                 model=${ARCANA_TRELLIS_MODELS:-$model} ;;
@@ -215,7 +213,7 @@ for exe in "${requested[@]}"; do
     if [[ $backend == auto || $backend == vulkan ]]; then
         # Require updated pins rather than silently building CPU-only workers.
         case $exe in
-            trellis-mesh|trellis-texture|hunyuan3d) ;; # No Cargo feature needed.
+            trellis-mesh|trellis-texture) ;; # No Cargo feature needed.
             *) feature=vulkan ;;
         esac
     fi

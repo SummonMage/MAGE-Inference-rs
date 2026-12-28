@@ -51,11 +51,6 @@ anchor = "u2netp.segment"
 operations = ["u2netp.segment"]
 
 [[direct]]
-path = "hunyuan_pipeline.rs"
-anchor = "hunyuan3d.mesh"
-operations = ["hunyuan3d.mesh", "hunyuan3d.condition", "hunyuan3d.denoise", "hunyuan3d.vae-kv", "hunyuan3d.vae-query"]
-
-[[direct]]
 path = "windowed/author.rs"
 anchor = "settings::mage_command(bin)"
 operations = ["mage.author", "mage.chat"]

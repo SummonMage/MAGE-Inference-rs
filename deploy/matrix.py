@@ -107,14 +107,6 @@ def inspect(op, folder):
                 and isinstance(review["reason"], str) and review["reason"].strip(),
                 "invalid review")
         return {"score": review["score"]}
-    if op == "hunyuan3d.mesh":
-        obj = read(folder / "result.json")
-        if "positions" in obj or "indices" in obj:
-            indices = obj["indices"]
-            require(isinstance(indices, list) and len(indices) % 3 == 0,
-                    "incomplete triangle indices")
-            return mesh(obj["positions"], [indices[i:i+3] for i in range(0, len(indices), 3)])
-        return mesh(obj["vertices"], obj["faces"])
     if op.endswith((".mesh", ".bake", ".refine", ".texture")):
         return glb(folder / "result.glb")
     ext = {"wan22": "mp4", "ltx-video": "mp4", "dasheng-audiogen": "wav",
